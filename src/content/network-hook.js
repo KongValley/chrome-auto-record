@@ -13,6 +13,8 @@
   const QUICK_STATIC_RE = /\.(?:js|mjs|css|map|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|otf|mp4|webm|mp3|wav|pdf)(?:[?#]|$)/i;
 
   let captureEnabled = false;
+  // Keep early requests until the recording preferences arrive at document_idle.
+  let ignoreStaticNetwork = false;
   let initialized = false;
   let startupBuffer = [];
 
@@ -90,7 +92,7 @@
 
   function isSkippableUrl(url) {
     if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) return true;
-    return QUICK_STATIC_RE.test(url);
+    return ignoreStaticNetwork && QUICK_STATIC_RE.test(url);
   }
 
   function getTargetOrigin() {
@@ -108,6 +110,13 @@
     if (!initialized) {
       if (startupBuffer.length < STARTUP_BUFFER_LIMIT) {
         startupBuffer.push(record);
+      } else if (!QUICK_STATIC_RE.test(record.url)) {
+        // A burst of static requests must not crowd out early API responses.
+        const index = startupBuffer.findIndex((entry) => QUICK_STATIC_RE.test(entry.url));
+        if (index >= 0) {
+          startupBuffer.splice(index, 1);
+          startupBuffer.push(record);
+        }
       }
       return;
     }
@@ -132,12 +141,15 @@
     if (!msg || msg.source !== BRIDGE_SOURCE) return;
     if (msg.type === 'SET_NET_CAPTURE') {
       captureEnabled = Boolean(msg.enabled);
+      ignoreStaticNetwork = msg.ignoreStaticNetwork !== false;
       if (!initialized) {
         initialized = true;
         if (captureEnabled && startupBuffer.length > 0) {
           const pending = startupBuffer;
           startupBuffer = [];
-          pending.forEach((rec) => emitCaptured(rec));
+          pending.forEach((rec) => {
+            if (!isSkippableUrl(rec.url)) emitCaptured(rec);
+          });
         } else {
           startupBuffer = [];
         }

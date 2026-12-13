@@ -27,6 +27,7 @@
     maxPages: 5,
     waitAfterPageMs: 1500,
     listenApiPattern: '',
+    boundRequestId: null,
     outputFormat: 'json' // 'json' | 'csv' | 'console'
   };
 

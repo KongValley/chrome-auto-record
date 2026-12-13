@@ -27,7 +27,7 @@
 
   function computeStepsSig(steps) {
     if (!Array.isArray(steps)) return '0';
-    return steps.map((s) => `${s.id}:${s.timestamp || 0}:${s.label || ''}`).join('|');
+    return JSON.stringify(steps.map((s) => [s.id, s.timestamp, s.label, getStepSubline(s)]));
   }
 
   function computeNetSig(reqs) {
@@ -476,7 +476,7 @@
       <button type="button" class="btn btn-primary btn-sm" data-editor-action="save">保存修改</button>
     `;
 
-    footer.addEventListener('click', (e) => {
+    footer.addEventListener('click', async (e) => {
       const actionBtn = e.target.closest('button[data-editor-action]');
       if (!actionBtn) return;
       const action = actionBtn.getAttribute('data-editor-action');
@@ -536,8 +536,18 @@
         const multiInput = editor.querySelector('[data-field="extractMultiple"]');
         if (multiInput) patch.extractMultiple = Boolean(multiInput.checked);
 
-        sendMsg({ type: 'UPDATE_STEP', stepId: step.id, patch });
-        expandedStepId = null;
+        actionBtn.disabled = true;
+        const res = await sendMsg({ type: 'UPDATE_STEP', stepId: step.id, patch });
+        actionBtn.disabled = false;
+        if (!res?.ok || !res.state) {
+          showToast('步骤保存失败，请重试');
+          return;
+        }
+        if (expandedStepId === step.id) {
+          currentState = res.state;
+          expandedStepId = null;
+          renderAll({ force: true });
+        }
         showToast('步骤已更新');
       }
     });
@@ -642,7 +652,8 @@
               type: 'UPDATE_PAGINATION',
               pagination: {
                 enabled: true,
-                listenApiPattern: pattern
+                listenApiPattern: pattern,
+                boundRequestId: req.id
               }
             });
             showToast(`已绑定翻页监听接口: ${pattern}`);

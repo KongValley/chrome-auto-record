@@ -1,10 +1,13 @@
 (function (root, factory) {
-  const api = factory();
+  const networkUtils = typeof module === 'object' && module.exports
+    ? require('./network-utils.js')
+    : root.AutoRecordNetworkUtils;
+  const api = factory(networkUtils);
   if (typeof module === 'object' && module.exports) {
     module.exports = api;
   }
   root.AutoRecordExporters = api;
-})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (networkUtils) {
   'use strict';
 
   const FORMATS = [
@@ -157,35 +160,16 @@
     return { selector: rel, warning };
   }
 
-  const PAGE_PARAM_KEYS = ['page', 'p', 'pn', 'pageNum', 'pageNo', 'page_num', 'page_no', 'currPage', 'current'];
-
-  function findPageKeyInObject(obj) {
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
-    for (let i = 0; i < PAGE_PARAM_KEYS.length; i += 1) {
-      const k = PAGE_PARAM_KEYS[i];
-      if (Object.prototype.hasOwnProperty.call(obj, k)) {
-        return k;
-      }
-    }
-    return null;
-  }
-
   function parsePaginatedApiUrl(rawUrl) {
     try {
       const parsed = new URL(rawUrl);
       const baseUrl = `${parsed.origin}${parsed.pathname}`;
-      const params = {};
-      let pageKey = 'page';
-      parsed.searchParams.forEach((v, k) => {
-        if (PAGE_PARAM_KEYS.includes(k)) {
-          pageKey = k;
-        } else {
-          params[k] = v;
-        }
-      });
+      const params = Object.fromEntries(parsed.searchParams);
+      const pageKey = networkUtils.findPageKey(params);
+      if (pageKey) delete params[pageKey];
       return { baseUrl, params, pageKey };
     } catch (_err) {
-      return { baseUrl: String(rawUrl || ''), params: {}, pageKey: 'page' };
+      return { baseUrl: String(rawUrl || ''), params: {}, pageKey: null };
     }
   }
 
@@ -236,6 +220,7 @@
       maxPages: Math.max(1, Number(p.maxPages) || 5),
       waitAfterPageMs: Math.max(100, Number(p.waitAfterPageMs) || 1500),
       listenApiPattern: String(p.listenApiPattern || '').trim(),
+      boundRequestId: p.boundRequestId || null,
       outputFormat: p.outputFormat || 'json'
     };
   }
@@ -264,12 +249,13 @@
       if (isTrailingNextClick) {
         return;
       }
-      // In url_param mode, avoid duplicating the initial goto if urlTemplate already covers page 1
-      if (pagination.mode === 'url_param' && pagination.urlTemplate && step.type === 'goto' && index === 0) {
-        return;
-      }
       setupSteps.push(step);
     });
+
+    // The loop can replace navigation only when no setup action needs the initial page.
+    if (pagination.mode === 'url_param' && pagination.urlTemplate && setupSteps.length === 1 && setupSteps[0].type === 'goto') {
+      setupSteps.pop();
+    }
 
     return { setupSteps, extractSteps };
   }
@@ -352,13 +338,6 @@
       case 'wait':
         lines.push(`${indent}page.wait_for_timeout(${Number(step.durationMs) || 1000})`);
         break;
-      case 'api_capture': {
-        const pattern = step.urlPattern || step.url || '';
-        lines.push(`${indent}resp_${n} = page.wait_for_response(lambda r: ${pyStr(pattern)} in r.url and r.status == 200, timeout=15000)`);
-        lines.push(`${indent}api_payload_${n} = resp_${n}.json() if "json" in resp_${n}.headers.get("content-type", "") else resp_${n}.text()`);
-        lines.push(`${indent}api_responses.append({"url": resp_${n}.url, "data": api_payload_${n}})`);
-        break;
-      }
       case 'extract': {
         const field = step.fieldName || `field_${n}`;
         const attr = step.extractAttr || 'text';
@@ -385,6 +364,45 @@
       default:
         lines.push(`${indent}# 未处理的步骤类型: ${commentSafe(step.type)}`);
     }
+  }
+
+  function emitPlaywrightPythonSetup(lines, steps) {
+    // The panel appends captures after the triggering action. Arm all listeners before it.
+    const indent = '        ';
+    let actions = [];
+    let captures = [];
+    function emitGroup() {
+      const listeners = captures.map(({ step, n }) => {
+        const pattern = pyStr(step.urlPattern || step.url || '');
+        return `page.expect_response(lambda r: ${pattern} in r.url and r.status == 200, timeout=15000) as pending_${n}`;
+      });
+      if (listeners.length) {
+        lines.push('', `${indent}with ${listeners.join(', ')}:`);
+        if (!actions.length) lines.push(`${indent}    pass`);
+      }
+      const actionIndent = listeners.length ? indent + '    ' : indent;
+      for (const { step, n } of actions) {
+        emitPlaywrightPythonStep(lines, step, n, actionIndent);
+      }
+      for (const { n } of captures) {
+        lines.push(`${indent}resp_${n} = pending_${n}.value`);
+        lines.push(`${indent}api_payload_${n} = resp_${n}.json() if "json" in resp_${n}.headers.get("content-type", "") else resp_${n}.text()`);
+        lines.push(`${indent}api_responses.append({"url": resp_${n}.url, "data": api_payload_${n}})`);
+      }
+      actions = [];
+      captures = [];
+    }
+
+    steps.forEach((step, index) => {
+      const entry = { step, n: index + 1 };
+      if (step.type === 'api_capture') {
+        captures.push(entry);
+        return;
+      }
+      if (actions.length && step.type !== 'wait' && step.type !== 'extract') emitGroup();
+      actions.push(entry);
+    });
+    emitGroup();
   }
 
   function exportPlaywrightPython(steps, meta) {
@@ -439,9 +457,7 @@
     }
 
     const { setupSteps, extractSteps } = splitStepsForPagination(steps, pagination);
-    setupSteps.forEach((step, idx) => {
-      emitPlaywrightPythonStep(lines, step, idx + 1, '        ');
-    });
+    emitPlaywrightPythonSetup(lines, setupSteps);
 
     if (pagination) {
       const ind = '            ';
@@ -890,8 +906,7 @@
           lines.push(`  await page.goto(${jsStr(step.url)}, { waitUntil: 'domcontentloaded' });`);
           break;
         case 'new_tab':
-          lines.push('  const pages = context.pages();');
-          lines.push('  page = pages[pages.length - 1];');
+          lines.push('  page = context.pages().at(-1);');
           lines.push("  await page.waitForLoadState('domcontentloaded');");
           break;
         case 'click':
@@ -1363,7 +1378,7 @@
     const reqs = Array.isArray(meta && meta.networkRequests) ? meta.networkRequests : [];
     const pagination = getPaginationConfig(meta);
     const jsonReqs = reqs.filter((r) => r.isJson);
-    const selectedReqs = (jsonReqs.length > 0 ? jsonReqs : reqs).slice(0, 12);
+    const selectedReqs = jsonReqs.length > 0 ? jsonReqs : reqs;
 
     const lines = [
       'import json',
@@ -1378,6 +1393,17 @@
       '    })'
     ];
 
+    let targetReq = selectedReqs[0];
+    if (pagination && (pagination.boundRequestId || pagination.listenApiPattern)) {
+      const pattern = pagination.listenApiPattern;
+      targetReq = pagination.boundRequestId
+        ? reqs.find((req) => req.id === pagination.boundRequestId)
+        : reqs.find((req) => req.url.split('?')[0].endsWith(pattern)) || reqs.find((req) => req.url.includes(pattern));
+      if (!targetReq) {
+        return '# 未找到绑定的翻页接口，请在网络抓包中重新绑定后再导出。\n';
+      }
+    }
+
     if (selectedReqs.length === 0) {
       lines.push('');
       lines.push('    # 尚未抓到 XHR/Fetch 接口请求。请在录制时开启「抓取 XHR/Fetch 接口」并操作页面触发数据加载。');
@@ -1386,10 +1412,6 @@
       lines.push('    resp.raise_for_status()');
       lines.push('    print(resp.text[:500])');
     } else if (pagination) {
-      const targetReq =
-        (pagination.listenApiPattern &&
-          selectedReqs.find((r) => r.url.includes(pagination.listenApiPattern))) ||
-        selectedReqs[0];
       const rawMethod = String(targetReq.method || 'GET').toUpperCase();
       const method = rawMethod.toLowerCase();
       const standardMethods = new Set(['get', 'post', 'put', 'delete', 'patch', 'head', 'options']);
@@ -1409,7 +1431,7 @@
         }
       }
 
-      const bodyPageKey = parsedJsonBody !== null ? findPageKeyInObject(parsedJsonBody) : null;
+      const bodyPageKey = parsedUrl.pageKey ? null : networkUtils.findPageKey(parsedJsonBody);
 
       lines.push('    all_results = []');
       lines.push(`    # 基于抓包接口生成翻页循环模板: [${rawMethod}] ${commentSafe(targetReq.pathname || targetReq.url)}`);
@@ -1427,10 +1449,12 @@
       lines.push('        params = dict(base_params)');
       if (bodyPageKey) {
         lines.push('        payload = dict(base_payload)');
-        lines.push(`        payload[${pyStr(bodyPageKey)}] = page_num`);
+        const pageValue = typeof parsedJsonBody[bodyPageKey] === 'string' ? 'str(page_num)' : 'page_num';
+        lines.push(`        payload[${pyStr(bodyPageKey)}] = ${pageValue}`);
         lines.push(`        resp = ${callExpr}, headers=headers, params=params, json=payload, timeout=15)`);
       } else {
-        lines.push(`        params[${pyStr(parsedUrl.pageKey)}] = page_num`);
+        const queryKey = parsedUrl.pageKey || networkUtils.defaultPageKey(parsedUrl.params);
+        lines.push(`        params[${pyStr(queryKey)}] = page_num`);
         if (hasBody) {
           if (parsedJsonBody !== null) {
             lines.push('        payload = dict(base_payload) if isinstance(base_payload, dict) else base_payload');
@@ -1451,7 +1475,7 @@
       lines.push('        json.dump(all_results, f, ensure_ascii=False, indent=2)');
       lines.push('    print(f"已保存 {len(all_results)} 页接口响应到 crawled_api_data.json")');
     } else {
-      selectedReqs.forEach((req, idx) => {
+      selectedReqs.slice(0, 12).forEach((req, idx) => {
         const n = idx + 1;
         const rawMethod = String(req.method || 'GET').toUpperCase();
         const method = rawMethod.toLowerCase();
@@ -1533,6 +1557,7 @@
       })),
       networkRequests: reqs.map((req, index) => ({
         index: index + 1,
+        id: req.id,
         kind: req.kind,
         method: req.method,
         url: req.url,

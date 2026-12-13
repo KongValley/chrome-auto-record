@@ -61,7 +61,8 @@
         {
           source: BRIDGE_SOURCE,
           type: 'SET_NET_CAPTURE',
-          enabled
+          enabled,
+          ignoreStaticNetwork: state.settings?.ignoreStaticNetwork !== false
         },
         getTargetOrigin()
       );

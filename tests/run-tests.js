@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 
 const Selector = require('../src/shared/selector.js');
 const StepUtils = require('../src/shared/step-utils.js');
@@ -710,6 +711,84 @@ test('prefers structural candidate over card-1-specific href/text inside itemSel
   });
   assert.ok(code.includes('card.locator("a.detail-link").first'));
   assert.ok(code.includes('可能仅匹配第 1 张卡片'));
+});
+
+console.log('\n[8] Recording and export regressions');
+
+test('arms Python response listeners before the triggering click, including consecutive captures', () => {
+  const code = Exporters.exportSteps([
+    sampleSteps[0],
+    { type: 'click', selector: { type: 'css', value: '#go' } },
+    { type: 'wait', durationMs: 100 },
+    { type: 'api_capture', urlPattern: '/products' },
+    { type: 'api_capture', urlPattern: '/counts' }
+  ], 'playwright-python');
+  assert.doesNotMatch(code, /wait_for_response/);
+  assert.match(code, /page\.goto[\s\S]+page\.expect_response.*products[\s\S]+page\.expect_response.*counts[\s\S]+#go[\s\S]+pending_4\.value[\s\S]+pending_5\.value/);
+});
+
+test('URL pagination navigates before setup and skips redundant navigation for extraction alone', () => {
+  const pagination = { enabled: true, mode: 'url_param', urlTemplate: 'https://shop.example.com/list?page={page}' };
+  for (const format of ['playwright-python', 'playwright-js', 'drissionpage-python', 'selenium-python']) {
+    const code = Exporters.exportSteps(sampleSteps, format, { pagination });
+    const navigation = code.indexOf('get("https://shop.example.com")');
+    const initial = navigation >= 0 ? navigation : code.indexOf('goto("https://shop.example.com"');
+    assert.ok(initial >= 0 && initial < code.indexOf('显卡'), format);
+    const simple = Exporters.exportSteps([sampleSteps[0], sampleSteps[6]], format, { pagination });
+    assert.doesNotMatch(simple, /(?:get|goto)\("https:\/\/shop\.example\.com"/);
+  }
+});
+
+test('Playwright JS compiles after two new-tab operations', () => {
+  const newTab = { type: 'new_tab', url: 'https://shop.example.com/details' };
+  const code = Exporters.exportSteps([sampleSteps[0], newTab, newTab], 'playwright-js');
+  assert.equal(code.match(/context\.pages\(\)/g).length, 2);
+  new vm.Script(code);
+});
+
+test('resolves bound requests across the complete capture list and handles removed bindings', () => {
+  const networkRequests = Array.from({ length: 13 }, (_, i) => ({
+    id: `r${i + 1}`, url: `https://example.com/data/${i + 1}`, isJson: true
+  }));
+  const pagination = { enabled: true, listenApiPattern: '/data/13' };
+  const generate = () => Exporters.exportSteps([], 'python-requests', { networkRequests, pagination });
+  assert.ok(generate().includes('base_url = "https://example.com/data/13"'));
+  networkRequests.push({ id: 'r14', url: 'https://example.com/data/13?sort=desc', isJson: false });
+  pagination.boundRequestId = 'r14';
+  assert.ok(generate().includes('"sort": "desc"'));
+  networkRequests.pop();
+  assert.ok(generate().includes('重新绑定'));
+  assert.ok(!generate().includes('session.get('));
+  delete pagination.boundRequestId;
+  pagination.listenApiPattern = '/missing';
+  assert.ok(generate().includes('重新绑定'));
+});
+
+test('keeps business fields intact and preserves numeric string page types', () => {
+  const req = { method: 'POST', url: 'https://example.com/items?pageNum=1&current=active' };
+  const generate = (body) => Exporters.exportSteps([], 'python-requests', {
+    networkRequests: [{ ...req, requestBody: JSON.stringify(body) }], pagination: { enabled: true }
+  });
+  for (const current of ['active', 2, null, false]) {
+    const code = generate({ current });
+    assert.ok(code.includes('params["pageNum"] = page_num'));
+    assert.ok(code.includes('"current": "active"'));
+    assert.ok(!code.includes('payload["current"]'));
+  }
+  req.url = 'https://example.com/items';
+  assert.ok(generate({ current: 'active' }).includes('params["page"] = page_num'));
+  assert.ok(generate({ page: '2' }).includes('payload["page"] = str(page_num)'));
+});
+
+test('URL templates leave nonnumeric business fields and fragments intact', () => {
+  assert.equal(
+    NetworkUtils.suggestUrlPageTemplate('https://example.com/list?current=active#results'),
+    'https://example.com/list?current=active&page={page}#results'
+  );
+  assert.equal(
+    NetworkUtils.suggestUrlPageTemplate('https://example.com/list?page=details&pageNo=1'),
+    'https://example.com/list?page=details&pageNo={page}'
+  );
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed.`);

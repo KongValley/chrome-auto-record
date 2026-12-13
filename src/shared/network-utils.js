@@ -248,21 +248,30 @@
     }
   }
 
+  const PAGE_PARAM_KEYS = ['page', 'pageNum', 'pageNo', 'page_num', 'page_no', 'currPage', 'pn', 'p', 'current'];
+
+  function findPageKey(params) {
+    if (!params || typeof params !== 'object' || Array.isArray(params)) return null;
+    for (const key of PAGE_PARAM_KEYS) {
+      const value = params[key];
+      if (Number.isSafeInteger(value) && value >= 0) return key;
+      if (typeof value === 'string' && /^\d+$/.test(value)) return key;
+    }
+    return null;
+  }
+
+  function defaultPageKey(params) {
+    return PAGE_PARAM_KEYS.find((key) => !Object.hasOwn(params, key)) || 'pageIndex';
+  }
+
   function suggestUrlPageTemplate(url) {
     if (!url) return '';
     try {
       const parsed = new URL(url);
-      const pageKeys = ['page', 'p', 'pn', 'pageNum', 'pageNo', 'page_num', 'page_no', 'currPage', 'current'];
-      for (let i = 0; i < pageKeys.length; i += 1) {
-        const key = pageKeys[i];
-        if (parsed.searchParams.has(key)) {
-          const copy = new URL(url);
-          copy.searchParams.set(key, '__PAGE_PLACEHOLDER__');
-          return copy.toString().replace('__PAGE_PLACEHOLDER__', '{page}');
-        }
-      }
-      const sep = parsed.search ? '&' : '?';
-      return `${url}${sep}page={page}`;
+      const params = Object.fromEntries(parsed.searchParams);
+      const key = findPageKey(params) || defaultPageKey(params);
+      parsed.searchParams.set(key, '{page}');
+      return parsed.toString().replace(`${key}=%7Bpage%7D`, `${key}={page}`);
     } catch (_err) {
       return url;
     }
@@ -278,6 +287,8 @@
     toCurl,
     toPythonRequests,
     extractUrlPattern,
+    findPageKey,
+    defaultPageKey,
     suggestUrlPageTemplate
   };
 });
