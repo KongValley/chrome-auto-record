@@ -1,0 +1,57 @@
+{
+  "manifest_version": 3,
+  "name": "Crawler Auto Record - 网页操作录制器",
+  "version": "1.0.0",
+  "description": "录制网页点击、输入、跳转、数据采集元素与 XHR/Fetch 接口抓包，支持列表翻页循环模板，一键导出 Playwright / DrissionPage / Selenium / Python requests / JSON / AI 爬虫脚本。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4abnwsT/fMK3dl3ECA91YVhhftAKgWD1W2ssqqjNT1YgyekJVPQ3DWASnzgSDVbw59V16d/y1dLllkx7O5zrudR9klW5gsPoYdnoCpg+AS1hfGbwSOzP2ruV3cuntceTX9H3G0ylROXEfHaVqX4wS6ZM0IgBoHPgsU4bF50CegiFx/bgcqSAJp42CMn9gqWxDR3oXdgkblOnRHSN8iBO8iFuf3a3/9IAaN4YV5vPoPSUAhRqD8u/r3V0VSqSfFa956yYdORrIFh4E3NuVRbZt4ccu0j8WTj5Awq+D2Bqg2qY7hEB7J0XOldQa1vByUbBE7X8/CaYvdc8mTpNm2dfbQIDAQAB",
+  "permissions": [
+    "activeTab",
+    "tabs",
+    "storage",
+    "scripting",
+    "sidePanel",
+    "webNavigation"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "action": {
+    "default_title": "打开 Crawler Auto Record 录制面板",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "side_panel": {
+    "default_path": "src/sidepanel/sidepanel.html"
+  },
+  "background": {
+    "service_worker": "src/background/service-worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": [
+        "src/content/network-hook.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": [
+        "src/shared/selector.js",
+        "src/content/recorder.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

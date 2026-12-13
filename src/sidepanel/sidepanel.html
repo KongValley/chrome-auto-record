@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Crawler Auto Record</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+  <div class="app">
+    <!-- Header & Primary Controls -->
+    <header class="header">
+      <div class="brand-row">
+        <div class="brand">
+          <span class="status-dot" id="statusDot"></span>
+          <span class="brand-title">Crawler Auto Record</span>
+        </div>
+        <div class="header-right">
+          <span class="step-badge" id="stepBadge">0 步</span>
+          <span class="net-badge" id="netBadge">0 API</span>
+          <button class="icon-btn" id="settingsToggleBtn" title="录制设置">⚙</button>
+        </div>
+      </div>
+
+      <div class="controls-row">
+        <button class="btn btn-primary" id="startBtn">● 开始录制</button>
+        <button class="btn btn-warning hidden" id="pauseBtn">❚❚ 暂停</button>
+        <button class="btn btn-primary hidden" id="resumeBtn">▶ 继续</button>
+        <button class="btn btn-danger hidden" id="stopBtn">■ 停止</button>
+        <button class="btn btn-extract" id="pickBtn" title="点击页面元素标记为爬虫数据采集目标">◎ 标记采集</button>
+      </div>
+
+      <div class="secondary-row">
+        <button class="btn btn-ghost btn-sm" id="addWaitBtn">+ 等待</button>
+        <button class="btn btn-ghost btn-sm" id="paginationToggleBtn">↻ 翻页循环</button>
+        <button class="btn btn-ghost btn-sm" id="clearBtn">清空</button>
+        <span class="status-text" id="statusText">就绪</span>
+      </div>
+    </header>
+
+    <!-- Collapsible Settings Panel -->
+    <section class="settings-drawer hidden" id="settingsDrawer">
+      <div class="settings-title">录制选项</div>
+      <label class="setting-item">
+        <input type="checkbox" id="optCaptureNetwork" />
+        <span>自动抓取 XHR / Fetch 网络接口请求与响应</span>
+      </label>
+      <label class="setting-item">
+        <input type="checkbox" id="optIgnoreStaticNetwork" />
+        <span>自动过滤图片/样式/脚本与统计埋点噪音</span>
+      </label>
+      <label class="setting-item">
+        <input type="checkbox" id="optMaskPasswords" />
+        <span>自动脱敏密码与敏感认证头（<code>{{PASSWORD}}</code>）</span>
+      </label>
+      <label class="setting-item">
+        <input type="checkbox" id="optMergeClickBeforeFill" />
+        <span>合并输入前的冗余点击（脚本更简洁）</span>
+      </label>
+      <label class="setting-item">
+        <input type="checkbox" id="optRecordScroll" />
+        <span>录制页面滚动操作（防抖合并）</span>
+      </label>
+      <label class="setting-item">
+        <input type="checkbox" id="optShowFloatingHud" />
+        <span>在页面右下角显示悬浮录制控制条</span>
+      </label>
+    </section>
+
+    <!-- Collapsible Pagination Loop Template Drawer -->
+    <section class="pagination-drawer hidden" id="paginationDrawer">
+      <div class="pagination-header">
+        <label class="setting-item" style="font-weight:600">
+          <input type="checkbox" id="pgEnabled" />
+          <span>启用列表翻页循环模板</span>
+        </label>
+        <button class="mini-btn" id="closePaginationBtn" title="收起">✕</button>
+      </div>
+
+      <div class="pg-grid">
+        <div class="field-group">
+          <label class="field-label">翻页方式</label>
+          <select id="pgMode" class="select-input">
+            <option value="next_button">点击「下一页」按钮</option>
+            <option value="infinite_scroll">下滑滚动加载更多</option>
+            <option value="url_param">URL 页码参数递增 ({page})</option>
+          </select>
+        </div>
+
+        <div class="inline-row">
+          <div class="field-group" style="flex:1">
+            <label class="field-label">起始页</label>
+            <input type="number" id="pgStartPage" class="text-input" min="1" value="1" />
+          </div>
+          <div class="field-group" style="flex:1">
+            <label class="field-label">最大翻页数</label>
+            <input type="number" id="pgMaxPages" class="text-input" min="1" max="500" value="5" />
+          </div>
+          <div class="field-group" style="flex:1">
+            <label class="field-label">间隔(ms)</label>
+            <input type="number" id="pgWaitMs" class="text-input" min="100" step="100" value="1500" />
+          </div>
+        </div>
+
+        <!-- Next button selector (for next_button mode) -->
+        <div class="field-group" id="pgNextBtnGroup">
+          <label class="field-label">
+            <span>「下一页」按钮定位器</span>
+            <button type="button" class="link-btn" id="pickNextBtn">◎ 页面点选</button>
+          </label>
+          <input type="text" id="pgNextBtnSelector" class="text-input mono" placeholder="如 a.next-page 或点击右上角「页面点选」" />
+        </div>
+
+        <!-- URL Template (for url_param mode) -->
+        <div class="field-group hidden" id="pgUrlTemplateGroup">
+          <label class="field-label">URL 页码模板（用 <code>{page}</code> 占位）</label>
+          <input type="text" id="pgUrlTemplate" class="text-input mono" placeholder="https://example.com/list?page={page}" />
+        </div>
+
+        <!-- List item container selector (optional) -->
+        <div class="field-group">
+          <label class="field-label">
+            <span>列表项容器定位器（可选，用于逐条结构化提取）</span>
+            <button type="button" class="link-btn" id="pickListItemBtn">◎ 页面点选</button>
+          </label>
+          <input type="text" id="pgItemSelector" class="text-input mono" placeholder="如 .product-card / tr.item（留空则按页提取）" />
+        </div>
+
+        <!-- Optional API listen pattern + output format -->
+        <div class="inline-row">
+          <div class="field-group" style="flex:1.4">
+            <label class="field-label">联动监听接口（可选）</label>
+            <input type="text" id="pgListenApi" class="text-input mono" placeholder="/api/list" />
+          </div>
+          <div class="field-group" style="flex:1">
+            <label class="field-label">结果保存</label>
+            <select id="pgOutputFormat" class="select-input">
+              <option value="json">保存 JSON</option>
+              <option value="csv">保存 CSV</option>
+              <option value="console">仅打印</option>
+            </select>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- View Tabs -->
+    <nav class="tabs">
+      <button class="tab active" data-tab="steps" id="tabSteps">操作步骤</button>
+      <button class="tab" data-tab="network" id="tabNetwork">网络抓包</button>
+      <button class="tab" data-tab="export" id="tabExport">导出脚本</button>
+    </nav>
+
+    <!-- Tab 1: Steps List -->
+    <main class="panel" id="stepsPanel">
+      <div class="pg-active-banner hidden" id="pgActiveBanner">
+        <span id="pgBannerText">↻ 已启用翻页循环模板</span>
+        <button class="link-btn" id="editPaginationBannerBtn">配置</button>
+      </div>
+      <div class="empty-state" id="emptyState">
+        <div class="empty-icon">🎬</div>
+        <div class="empty-title">暂无录制步骤</div>
+        <div class="empty-desc">
+          点击 <strong>「● 开始录制」</strong> 后在网页操作，将自动同步录制页面动作与 XHR/Fetch 接口；<br />
+          点击 <strong>「◎ 标记采集」</strong> 点选数据字段，点击 <strong>「↻ 翻页循环」</strong> 一键生成多页列表采集模板。
+        </div>
+      </div>
+      <div class="step-list" id="stepList"></div>
+    </main>
+
+    <!-- Tab 2: Network Capture (XHR/Fetch) -->
+    <main class="panel hidden" id="networkPanel">
+      <div class="net-toolbar">
+        <input type="text" id="netSearchInput" class="text-input" placeholder="过滤接口 URL / 路径..." />
+        <label class="net-filter-check">
+          <input type="checkbox" id="netJsonOnly" />
+          <span>仅JSON</span>
+        </label>
+        <button class="btn btn-ghost btn-sm" id="clearNetBtn">清空</button>
+      </div>
+      <div class="empty-state" id="netEmptyState">
+        <div class="empty-icon">🌐</div>
+        <div class="empty-title">暂无抓包接口</div>
+        <div class="empty-desc">
+          点击 <strong>「● 开始录制」</strong> 后在网页触发搜索、筛选、翻页等操作，<br />
+          页面发起的 XHR / Fetch 接口请求与 JSON 响应会自动显示在这里。
+        </div>
+      </div>
+      <div class="net-list" id="netList"></div>
+    </main>
+
+    <!-- Tab 3: Script Export -->
+    <main class="panel hidden" id="exportPanel">
+      <div class="export-toolbar">
+        <select id="exportFormatSelect" class="select-input"></select>
+        <button class="btn btn-primary btn-sm" id="copyCodeBtn">复制</button>
+        <button class="btn btn-ghost btn-sm" id="downloadCodeBtn">下载</button>
+      </div>
+      <div class="export-meta" id="exportMeta"></div>
+      <pre class="code-preview"><code id="codePreview"></code></pre>
+    </main>
+
+    <!-- Toast Notification -->
+    <div class="toast hidden" id="toast"></div>
+  </div>
+
+  <script src="../shared/step-utils.js"></script>
+  <script src="../shared/network-utils.js"></script>
+  <script src="../shared/exporters.js"></script>
+  <script src="sidepanel.js"></script>
+</body>
+</html>
