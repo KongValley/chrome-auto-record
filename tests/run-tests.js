@@ -603,6 +603,115 @@ test('buildListSelector avoids bare tag fallback like div', () => {
   assert.equal(res.matchCount, 2);
 });
 
+console.log('\n[7] Second-Pass Review (v1.0.1) Regression Tests');
+
+test('coalesces consecutive scroll steps even with null selector', () => {
+  let steps = [];
+  steps = StepUtils.appendStep(steps, {
+    type: 'scroll',
+    url: 'https://example.com/list',
+    frameUrl: 'https://example.com/list',
+    x: 0,
+    y: 400
+  });
+  steps = StepUtils.appendStep(steps, {
+    type: 'scroll',
+    url: 'https://example.com/list',
+    frameUrl: 'https://example.com/list',
+    x: 0,
+    y: 1200
+  });
+  assert.equal(steps.length, 1);
+  assert.equal(steps[0].y, 1200);
+});
+
+test('merges preceding click on same select even after >1.5s delay', () => {
+  const sel = { type: 'css', value: '#category' };
+  const t = Date.now();
+  let steps = [];
+  steps = StepUtils.appendStep(steps, { type: 'click', selector: sel, frameUrl: 'https://a.com', timestamp: t });
+  steps = StepUtils.appendStep(steps, {
+    type: 'select',
+    selector: sel,
+    frameUrl: 'https://a.com',
+    value: 'gpu',
+    optionText: '显卡',
+    timestamp: t + 4200
+  });
+  assert.equal(steps.length, 1);
+  assert.equal(steps[0].type, 'select');
+});
+
+test('updates JSON body page key instead of query params for POST JSON paginated APIs', () => {
+  const postApi = NetworkUtils.normalizeCapturedRequest({
+    kind: 'fetch',
+    method: 'POST',
+    url: 'https://api.example.com/v1/products/search?lang=zh',
+    requestHeaders: { 'Content-Type': 'application/json' },
+    requestBody: JSON.stringify({ keyword: '显卡', pageNum: 1, pageSize: 20, inStock: true }),
+    status: 200,
+    responseContentType: 'application/json',
+    responseBodyPreview: '{"items":[]}'
+  });
+  const code = Exporters.exportSteps([], 'python-requests', {
+    networkRequests: [postApi],
+    pagination: { enabled: true, mode: 'next_button', startPage: 1, maxPages: 3, waitAfterPageMs: 1000 }
+  });
+  assert.ok(code.includes('payload["pageNum"] = page_num'));
+  assert.ok(!code.includes('params["page"] = page_num'));
+  assert.ok(code.includes('"inStock": True'));
+});
+
+test('saves intercepted API responses to crawled_api_responses.json across browser exporters', () => {
+  const pg = {
+    enabled: true,
+    mode: 'next_button',
+    nextButtonSelector: { type: 'css', value: '.next' },
+    maxPages: 2,
+    waitAfterPageMs: 1000,
+    listenApiPattern: '/v1/list',
+    outputFormat: 'csv'
+  };
+  const pwPy = Exporters.exportSteps(sampleSteps, 'playwright-python', { pagination: pg });
+  assert.ok(pwPy.includes('import json'));
+  assert.ok(pwPy.includes('crawled_api_responses.json'));
+
+  const dpPy = Exporters.exportSteps(sampleSteps, 'drissionpage-python', { pagination: pg });
+  assert.ok(dpPy.includes('import json'));
+  assert.ok(dpPy.includes('crawled_api_responses.json'));
+
+  const pwJs = Exporters.exportSteps(sampleSteps, 'playwright-js', { pagination: pg });
+  assert.ok(pwJs.includes('crawled_api_responses.json'));
+});
+
+test('prefers structural candidate over card-1-specific href/text inside itemSelector loop and warns when none', () => {
+  const itemSel = { type: 'css', value: '.product-card' };
+  const stepsWithFallback = [
+    {
+      type: 'extract',
+      fieldName: 'detail_url',
+      extractAttr: 'href',
+      selector: { type: 'css', strategy: 'href', value: 'a[href="/item/1001"]' },
+      selectors: [
+        { type: 'css', strategy: 'href', value: 'a[href="/item/1001"]' },
+        { type: 'css', strategy: 'css-path', value: '#list > div.product-card:nth-of-type(1) > a.detail-link' }
+      ]
+    },
+    {
+      type: 'extract',
+      fieldName: 'fixed_title',
+      extractAttr: 'text',
+      selector: { type: 'xpath', strategy: 'xpath-text', value: '//h3[normalize-space()="RTX 5090"]' },
+      selectors: [{ type: 'xpath', strategy: 'xpath-text', value: '//h3[normalize-space()="RTX 5090"]' }]
+    }
+  ];
+  const code = Exporters.exportSteps(stepsWithFallback, 'playwright-python', {
+    pagination: { enabled: true, mode: 'next_button', itemSelector: itemSel, maxPages: 2 }
+  });
+  assert.ok(code.includes('card.locator("a.detail-link").first'));
+  assert.ok(code.includes('可能仅匹配第 1 张卡片'));
+});
+
 console.log(`\nSummary: ${passed} passed, ${failed} failed.`);
 if (failed > 0) {
   process.exit(1);

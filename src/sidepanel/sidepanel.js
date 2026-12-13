@@ -22,6 +22,31 @@
   let expandedNetId = null;
   let selectedFormat = 'playwright-python';
   let toastTimer = null;
+  let lastStepsSig = '';
+  let lastNetSig = '';
+
+  function computeStepsSig(steps) {
+    if (!Array.isArray(steps)) return '0';
+    return steps.map((s) => `${s.id}:${s.timestamp || 0}:${s.label || ''}`).join('|');
+  }
+
+  function computeNetSig(reqs) {
+    if (!Array.isArray(reqs)) return '0';
+    return `${reqs.length}:${reqs.length > 0 ? reqs[reqs.length - 1].id : ''}`;
+  }
+
+  function isEditingStepInline() {
+    const active = document.activeElement;
+    return Boolean(active && active.closest && active.closest('.step-editor'));
+  }
+
+  function hasSelectionInNetCode() {
+    const sel = window.getSelection ? window.getSelection() : null;
+    if (!sel || sel.isCollapsed) return false;
+    const anchor = sel.anchorNode;
+    const el = anchor && anchor.nodeType === 1 ? anchor : anchor && anchor.parentElement;
+    return Boolean(el && el.closest && el.closest('.net-code'));
+  }
 
   // DOM refs
   const statusDot = document.getElementById('statusDot');
@@ -512,6 +537,7 @@
         if (multiInput) patch.extractMultiple = Boolean(multiInput.checked);
 
         sendMsg({ type: 'UPDATE_STEP', stepId: step.id, patch });
+        expandedStepId = null;
         showToast('步骤已更新');
       }
     });
@@ -682,14 +708,26 @@
     codePreview.textContent = code;
   }
 
-  function renderAll() {
+  function renderAll(options) {
+    const force = Boolean(options && options.force);
     renderHeader();
     renderSettings();
     renderPagination();
+
     if (activeTab === 'steps') {
-      renderSteps();
+      const sig = computeStepsSig(currentState.steps);
+      if (force || (sig !== lastStepsSig && !isEditingStepInline())) {
+        renderSteps();
+        lastStepsSig = sig;
+      }
     } else if (activeTab === 'network') {
-      renderNetwork();
+      const sig = computeNetSig(currentState.networkRequests);
+      if (force || (sig !== lastNetSig && !hasSelectionInNetCode())) {
+        const prevScroll = networkPanel.scrollTop;
+        renderNetwork();
+        networkPanel.scrollTop = prevScroll;
+        lastNetSig = sig;
+      }
     } else {
       renderExport();
     }
@@ -703,7 +741,7 @@
     stepsPanel.classList.toggle('hidden', tab !== 'steps');
     networkPanel.classList.toggle('hidden', tab !== 'network');
     exportPanel.classList.toggle('hidden', tab !== 'export');
-    renderAll();
+    renderAll({ force: true });
   }
 
   function pushPaginationUpdate() {
@@ -827,7 +865,7 @@
     const res = await sendMsg({ type: 'CLEAR_STEPS' });
     if (res && res.state) {
       currentState = res.state;
-      renderAll();
+      renderAll({ force: true });
       showToast('已清空操作步骤');
     }
   });
@@ -837,7 +875,7 @@
     const res = await sendMsg({ type: 'CLEAR_NETWORK' });
     if (res && res.state) {
       currentState = res.state;
-      renderAll();
+      renderAll({ force: true });
       showToast('已清空抓包列表');
     }
   });
@@ -917,7 +955,7 @@
   sendMsg({ type: 'GET_STATE' }).then((res) => {
     if (res && res.state) {
       currentState = res.state;
-      renderAll();
+      renderAll({ force: true });
     }
   });
 })();

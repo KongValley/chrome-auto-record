@@ -174,9 +174,7 @@
     }
 
     if (step.type === 'select' && last && last.type === 'click' && sameTarget(last, step)) {
-      if (Math.abs((step.timestamp || 0) - (last.timestamp || 0)) < 1500) {
-        next.pop();
-      }
+      next.pop();
     }
 
     if (step.type === 'dblclick' && last && last.type === 'click' && sameTarget(last, step)) {
@@ -189,7 +187,7 @@
       }
     }
 
-    if (step.type === 'scroll' && last && last.type === 'scroll' && last.url === step.url && sameTarget(last, step)) {
+    if (step.type === 'scroll' && last && last.type === 'scroll' && last.url === step.url && last.frameUrl === step.frameUrl) {
       const merged = Object.assign({}, last, {
         x: step.x,
         y: step.y,

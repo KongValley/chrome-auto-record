@@ -10,6 +10,7 @@ let state = {
   pickMode: false,
   pickTarget: 'extract', // 'extract' | 'next_button' | 'list_item'
   activeTabId: null,
+  pendingNewTabId: null,
   activeTabUrl: '',
   activeTabTitle: '',
   startUrl: '',
@@ -47,11 +48,12 @@ function getPublicState() {
   };
 }
 
-function getContentState() {
+function getContentStateForTab(tabId) {
+  const isTargetTab = !state.activeTabId || !tabId || tabId === state.activeTabId;
   const extractCount = state.steps.filter((s) => s.type === 'extract').length;
   return {
-    status: state.status,
-    pickMode: state.pickMode,
+    status: isTargetTab ? state.status : 'idle',
+    pickMode: isTargetTab ? state.pickMode : false,
     pickTarget: state.pickTarget,
     stepCount: state.steps.length,
     extractCount,
@@ -76,7 +78,9 @@ function ensureLoaded() {
         }
         updateBadge();
       })
-      .catch(() => {});
+      .catch(() => {
+        loadPromise = null;
+      });
   }
   return loadPromise;
 }
@@ -112,7 +116,7 @@ function scheduleNetworkPersistAndBroadcast() {
     chrome.runtime.sendMessage({ type: 'PANEL_STATE_UPDATE', state: getPublicState() }).catch(() => {});
     if (state.activeTabId) {
       chrome.tabs
-        .sendMessage(state.activeTabId, { type: 'STATE_UPDATE', state: getContentState() })
+        .sendMessage(state.activeTabId, { type: 'STATE_UPDATE', state: getContentStateForTab(state.activeTabId) })
         .catch(() => {});
     }
   }, 120);
@@ -157,7 +161,6 @@ async function ensureContentScriptsInjected(tabId) {
 
 async function broadcastState() {
   updateBadge();
-  const contentPayload = { type: 'STATE_UPDATE', state: getContentState() };
   const panelPayload = { type: 'PANEL_STATE_UPDATE', state: getPublicState() };
 
   chrome.runtime.sendMessage(panelPayload).catch(() => {});
@@ -167,7 +170,9 @@ async function broadcastState() {
     for (let i = 0; i < tabs.length; i += 1) {
       const tab = tabs[i];
       if (tab && tab.id && isInjectableUrl(tab.url)) {
-        chrome.tabs.sendMessage(tab.id, contentPayload).catch(() => {});
+        chrome.tabs
+          .sendMessage(tab.id, { type: 'STATE_UPDATE', state: getContentStateForTab(tab.id) })
+          .catch(() => {});
       }
     }
   } catch (_err) {
@@ -207,9 +212,10 @@ chrome.tabs.onCreated.addListener(async (tab) => {
   await ensureLoaded();
   if (state.status !== 'recording') return;
   if (tab.openerTabId && tab.openerTabId === state.activeTabId) {
-    state.activeTabId = tab.id;
     const url = tab.pendingUrl || tab.url || '';
     if (isInjectableUrl(url)) {
+      state.activeTabId = tab.id;
+      state.pendingNewTabId = null;
       state.activeTabUrl = url;
       state.steps = StepUtils.appendStep(
         state.steps,
@@ -223,7 +229,26 @@ chrome.tabs.onCreated.addListener(async (tab) => {
       );
       await saveState();
       await broadcastState();
+    } else {
+      state.pendingNewTabId = tab.id;
+      await saveState();
     }
+  }
+});
+
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  await ensureLoaded();
+  let changed = false;
+  if (state.activeTabId === tabId) {
+    state.activeTabId = null;
+    changed = true;
+  }
+  if (state.pendingNewTabId === tabId) {
+    state.pendingNewTabId = null;
+    changed = true;
+  }
+  if (changed) {
+    await saveState();
   }
 });
 
@@ -254,6 +279,30 @@ chrome.webNavigation.onCommitted.addListener(async (details) => {
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   await ensureLoaded();
+  if (state.status === 'recording' && state.pendingNewTabId && tabId === state.pendingNewTabId) {
+    const resolvedUrl = changeInfo.url || (tab && tab.url) || '';
+    if (isInjectableUrl(resolvedUrl)) {
+      state.pendingNewTabId = null;
+      state.activeTabId = tabId;
+      state.activeTabUrl = resolvedUrl;
+      state.activeTabTitle = (tab && tab.title) || '';
+      state.steps = StepUtils.appendStep(
+        state.steps,
+        {
+          type: 'new_tab',
+          url: resolvedUrl,
+          pageTitle: state.activeTabTitle,
+          timestamp: Date.now()
+        },
+        state.settings
+      );
+      await ensureContentScriptsInjected(tabId);
+      await saveState();
+      await broadcastState();
+      return;
+    }
+  }
+
   if (state.status === 'recording' && tabId === state.activeTabId) {
     if (changeInfo.url && isInjectableUrl(changeInfo.url)) {
       state.activeTabUrl = changeInfo.url;
@@ -262,7 +311,9 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       state.activeTabTitle = changeInfo.title;
     }
     if (changeInfo.status === 'complete' && isInjectableUrl(tab.url)) {
-      chrome.tabs.sendMessage(tabId, { type: 'STATE_UPDATE', state: getContentState() }).catch(() => {});
+      chrome.tabs
+        .sendMessage(tabId, { type: 'STATE_UPDATE', state: getContentStateForTab(tabId) })
+        .catch(() => {});
       await saveState();
       chrome.runtime.sendMessage({ type: 'PANEL_STATE_UPDATE', state: getPublicState() }).catch(() => {});
     }
@@ -277,6 +328,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     switch (message.type) {
       case 'GET_STATE': {
+        if (sender && sender.tab && sender.tab.id) {
+          sendResponse({ ok: true, state: getContentStateForTab(sender.tab.id) });
+          break;
+        }
         if (!state.activeTabUrl) {
           const tab = await getCurrentActiveTab();
           if (tab) {
@@ -463,6 +518,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const rawReq = message.request;
         if (!rawReq || state.status !== 'recording' || state.settings.captureNetwork === false) {
           sendResponse({ ok: false, ignored: true });
+          break;
+        }
+        if (sender && sender.tab && state.activeTabId && sender.tab.id !== state.activeTabId) {
+          sendResponse({ ok: false, ignored: true, reason: 'inactive_tab' });
           break;
         }
         const ignoreOpts = {

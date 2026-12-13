@@ -10,6 +10,7 @@
   const MAX_BODY_LEN = 4000;
   const MAX_RESP_LEN = 2500;
   const STARTUP_BUFFER_LIMIT = 25;
+  const QUICK_STATIC_RE = /\.(?:js|mjs|css|map|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|otf|mp4|webm|mp3|wav|pdf)(?:[?#]|$)/i;
 
   let captureEnabled = false;
   let initialized = false;
@@ -85,6 +86,11 @@
   function isTextLikeContentType(ct) {
     if (!ct) return true;
     return /json|text|xml|javascript|form-urlencoded|graphql/i.test(ct);
+  }
+
+  function isSkippableUrl(url) {
+    if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) return true;
+    return QUICK_STATIC_RE.test(url);
   }
 
   function getTargetOrigin() {
@@ -163,14 +169,17 @@
           if (init && init.body !== undefined) {
             reqBody = serializeRequestBody(init.body);
           } else if (!['GET', 'HEAD'].includes(String(method).toUpperCase()) && !input.bodyUsed) {
-            try {
-              reqBodyPromise = input
-                .clone()
-                .text()
-                .then((t) => truncate(t, MAX_BODY_LEN))
-                .catch(() => '');
-            } catch (_cloneErr) {
-              reqBodyPromise = null;
+            const reqCt = (input.headers && input.headers.get && input.headers.get('content-type')) || '';
+            if (isTextLikeContentType(reqCt)) {
+              try {
+                reqBodyPromise = input
+                  .clone()
+                  .text()
+                  .then((t) => truncate(t, MAX_BODY_LEN))
+                  .catch(() => '');
+              } catch (_cloneErr) {
+                reqBodyPromise = null;
+              }
             }
           }
         } else {
@@ -183,6 +192,10 @@
         }
       } catch (_err) {
         // ignore extraction errors
+      }
+
+      if (isSkippableUrl(url)) {
+        return origFetch.apply(this, arguments);
       }
 
       const emitWithBody = (record) => {
@@ -307,7 +320,7 @@
 
     XMLHttpRequest.prototype.send = function hookedSend(body) {
       const shouldInspect = !initialized || captureEnabled;
-      if (shouldInspect && this.__arMeta) {
+      if (shouldInspect && this.__arMeta && !isSkippableUrl(this.__arMeta.url)) {
         const meta = this.__arMeta;
         meta.startedAt = Date.now();
         meta.body = serializeRequestBody(body);

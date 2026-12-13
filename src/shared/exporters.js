@@ -130,15 +130,54 @@
     return { type: 'css', value };
   }
 
+  function isCardSpecificSelector(sel) {
+    if (!sel || !sel.value) return false;
+    const v = String(sel.value).trim();
+    if (sel.type === 'xpath') {
+      return /normalize-space\(\s*\)\s*=|@href\s*=|@id\s*=/.test(v);
+    }
+    return /^#[^ >]+$/.test(v) || /\[href=/.test(v);
+  }
+
+  function pickBestCardChildSelector(step, itemSel) {
+    const primary = getPrimarySelector(step);
+    let chosen = primary;
+    if (isCardSpecificSelector(primary) && Array.isArray(step && step.selectors)) {
+      const structural = step.selectors.find(
+        (c) => c && c.type === 'css' && (c.strategy === 'css-path' || c.strategy === 'class') && !isCardSpecificSelector(c)
+      );
+      if (structural) {
+        chosen = structural;
+      }
+    }
+    const rel = relativizeSelectorForItem(chosen, itemSel);
+    const warning = isCardSpecificSelector(rel)
+      ? '注意: 该子定位器可能仅匹配第 1 张卡片，建议调整为卡片内相对 class/标签选择器'
+      : '';
+    return { selector: rel, warning };
+  }
+
+  const PAGE_PARAM_KEYS = ['page', 'p', 'pn', 'pageNum', 'pageNo', 'page_num', 'page_no', 'currPage', 'current'];
+
+  function findPageKeyInObject(obj) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    for (let i = 0; i < PAGE_PARAM_KEYS.length; i += 1) {
+      const k = PAGE_PARAM_KEYS[i];
+      if (Object.prototype.hasOwnProperty.call(obj, k)) {
+        return k;
+      }
+    }
+    return null;
+  }
+
   function parsePaginatedApiUrl(rawUrl) {
-    const pageKeys = ['page', 'p', 'pn', 'pageNum', 'pageNo', 'page_num', 'page_no', 'currPage', 'current'];
     try {
       const parsed = new URL(rawUrl);
       const baseUrl = `${parsed.origin}${parsed.pathname}`;
       const params = {};
       let pageKey = 'page';
       parsed.searchParams.forEach((v, k) => {
-        if (pageKeys.includes(k)) {
+        if (PAGE_PARAM_KEYS.includes(k)) {
           pageKey = k;
         } else {
           params[k] = v;
@@ -352,7 +391,7 @@
     const pagination = getPaginationConfig(meta);
     const hasExtract = steps.some((s) => s.type === 'extract');
     const hasApiStep = steps.some((s) => s.type === 'api_capture');
-    const needsJson = Boolean(pagination && pagination.outputFormat === 'json');
+    const needsJson = Boolean(pagination && (pagination.outputFormat === 'json' || pagination.listenApiPattern));
     const needsCsv = Boolean(pagination && pagination.outputFormat === 'csv');
 
     const lines = [];
@@ -455,7 +494,10 @@
       lines.push('');
       appendPythonSaveSnippet(lines, '        ', 'all_results', pagination.outputFormat);
       if (pagination.listenApiPattern) {
-        lines.push('        print(f"共拦截到 {len(api_responses)} 条目标 API 响应")');
+        lines.push('        if api_responses:');
+        lines.push('            with open("crawled_api_responses.json", "w", encoding="utf-8") as f:');
+        lines.push('                json.dump(api_responses, f, ensure_ascii=False, indent=2)');
+        lines.push('        print(f"共拦截到 {len(api_responses)} 条目标 API 响应，已保存到 crawled_api_responses.json")');
       }
     } else {
       lines.push('');
@@ -489,8 +531,11 @@
         extractSteps.forEach((es, idx) => {
           const field = es.fieldName || `field_${idx + 1}`;
           const attr = es.extractAttr || 'text';
-          const relSel = relativizeSelectorForItem(getPrimarySelector(es), pagination.itemSelector);
-          const pwSel = playwrightSelectorStr(relSel);
+          const picked = pickBestCardChildSelector(es, pagination.itemSelector);
+          const pwSel = playwrightSelectorStr(picked.selector);
+          if (picked.warning) {
+            lines.push(`${ind}    # ${picked.warning}`);
+          }
           lines.push(`${ind}    sub = card.locator(${pyStr(pwSel)}).first`);
           if (attr === 'text') {
             lines.push(`${ind}    row[${pyStr(field)}] = sub.inner_text().strip() if sub.count() > 0 else ""`);
@@ -636,7 +681,7 @@
     const hasWait = steps.some((s) => s.type === 'wait') || Boolean(pagination);
 
     const lines = [];
-    if (pagination && pagination.outputFormat === 'json') lines.push('import json');
+    if (pagination && (pagination.outputFormat === 'json' || pagination.listenApiPattern)) lines.push('import json');
     if (pagination && pagination.outputFormat === 'csv') lines.push('import csv');
     if (hasWait) lines.push('import time');
     lines.push('from DrissionPage import ChromiumPage', '', '');
@@ -722,7 +767,10 @@
       lines.push('');
       appendPythonSaveSnippet(lines, '    ', 'all_results', pagination.outputFormat);
       if (pagination.listenApiPattern) {
-        lines.push('    print(f"共监听到 {len(api_responses)} 条目标 API 响应")');
+        lines.push('    if api_responses:');
+        lines.push('        with open("crawled_api_responses.json", "w", encoding="utf-8") as f:');
+        lines.push('            json.dump(api_responses, f, ensure_ascii=False, indent=2)');
+        lines.push('    print(f"共监听到 {len(api_responses)} 条目标 API 响应，已保存到 crawled_api_responses.json")');
       }
     } else {
       lines.push('');
@@ -745,8 +793,11 @@
         extractSteps.forEach((es, idx) => {
           const field = es.fieldName || `field_${idx + 1}`;
           const attr = es.extractAttr || 'text';
-          const relSel = relativizeSelectorForItem(getPrimarySelector(es), pagination.itemSelector);
-          const dpSel = drissionSelectorStr(relSel);
+          const picked = pickBestCardChildSelector(es, pagination.itemSelector);
+          const dpSel = drissionSelectorStr(picked.selector);
+          if (picked.warning) {
+            lines.push(`${ind}    # ${picked.warning}`);
+          }
           lines.push(`${ind}    sub = card.ele(${pyStr(dpSel)}, timeout=0.5)`);
           if (attr === 'text') {
             lines.push(`${ind}    row[${pyStr(field)}] = sub.text.strip() if sub else ""`);
@@ -800,7 +851,7 @@
     const hasApiStep = steps.some((s) => s.type === 'api_capture');
 
     const lines = ["const { chromium } = require('playwright');"];
-    if (pagination && pagination.outputFormat !== 'console') {
+    if (pagination && (pagination.outputFormat !== 'console' || pagination.listenApiPattern)) {
       lines.push("const fs = require('fs');");
     }
     lines.push(
@@ -971,6 +1022,12 @@
       } else {
         lines.push("  console.log('采集总数:', allResults.length, allResults.slice(0, 3));");
       }
+      if (pagination.listenApiPattern) {
+        lines.push('  if (apiResponses.length > 0) {');
+        lines.push("    fs.writeFileSync('crawled_api_responses.json', JSON.stringify(apiResponses, null, 2), 'utf8');");
+        lines.push("    console.log('已保存 crawled_api_responses.json，条数:', apiResponses.length);");
+        lines.push('  }');
+      }
     } else {
       lines.push('');
       if (hasExtract) lines.push("  console.log('采集结果:', extractedData);");
@@ -993,8 +1050,11 @@
         extractSteps.forEach((es, idx) => {
           const field = es.fieldName || `field_${idx + 1}`;
           const attr = es.extractAttr || 'text';
-          const relSel = relativizeSelectorForItem(getPrimarySelector(es), pagination.itemSelector);
-          const pwSel = playwrightSelectorStr(relSel);
+          const picked = pickBestCardChildSelector(es, pagination.itemSelector);
+          const pwSel = playwrightSelectorStr(picked.selector);
+          if (picked.warning) {
+            lines.push(`${ind}  // ${picked.warning}`);
+          }
           lines.push(`${ind}  const sub${idx + 1} = card.locator(${jsStr(pwSel)}).first();`);
           if (attr === 'text') {
             lines.push(`${ind}  row[${jsStr(field)}] = (await sub${idx + 1}.count()) > 0 ? (await sub${idx + 1}.innerText()).trim() : '';`);
@@ -1049,7 +1109,7 @@
     const hasWait = steps.some((s) => s.type === 'wait') || Boolean(pagination);
 
     const lines = [];
-    if (pagination && pagination.outputFormat === 'json') lines.push('import json');
+    if (pagination && (pagination.outputFormat === 'json' || pagination.listenApiPattern)) lines.push('import json');
     if (pagination && pagination.outputFormat === 'csv') lines.push('import csv');
     if (hasWait) lines.push('import time');
     lines.push(
@@ -1249,8 +1309,11 @@
         extractSteps.forEach((es, idx) => {
           const field = es.fieldName || `field_${idx + 1}`;
           const attr = es.extractAttr || 'text';
-          const relSel = relativizeSelectorForItem(getPrimarySelector(es), pagination.itemSelector);
-          lines.push(`${ind}    found = card.find_elements(${byArgs(relSel)})`);
+          const picked = pickBestCardChildSelector(es, pagination.itemSelector);
+          if (picked.warning) {
+            lines.push(`${ind}    # ${picked.warning}`);
+          }
+          lines.push(`${ind}    found = card.find_elements(${byArgs(picked.selector)})`);
           if (attr === 'text') {
             lines.push(`${ind}    row[${pyStr(field)}] = found[0].text.strip() if found else ""`);
           } else if (attr === 'html') {
@@ -1346,6 +1409,8 @@
         }
       }
 
+      const bodyPageKey = parsedJsonBody !== null ? findPageKeyInObject(parsedJsonBody) : null;
+
       lines.push('    all_results = []');
       lines.push(`    # 基于抓包接口生成翻页循环模板: [${rawMethod}] ${commentSafe(targetReq.pathname || targetReq.url)}`);
       lines.push(`    base_url = ${pyStr(parsedUrl.baseUrl)}`);
@@ -1360,16 +1425,22 @@
       }
       lines.push(`    for page_num in range(${pagination.startPage}, ${pagination.startPage + pagination.maxPages}):`);
       lines.push('        params = dict(base_params)');
-      lines.push(`        params[${pyStr(parsedUrl.pageKey)}] = page_num`);
-      if (hasBody) {
-        if (parsedJsonBody !== null) {
-          lines.push('        payload = dict(base_payload) if isinstance(base_payload, dict) else base_payload');
-          lines.push(`        resp = ${callExpr}, headers=headers, params=params, json=payload, timeout=15)`);
-        } else {
-          lines.push(`        resp = ${callExpr}, headers=headers, params=params, data=raw_body.encode("utf-8"), timeout=15)`);
-        }
+      if (bodyPageKey) {
+        lines.push('        payload = dict(base_payload)');
+        lines.push(`        payload[${pyStr(bodyPageKey)}] = page_num`);
+        lines.push(`        resp = ${callExpr}, headers=headers, params=params, json=payload, timeout=15)`);
       } else {
-        lines.push(`        resp = ${callExpr}, headers=headers, params=params, timeout=15)`);
+        lines.push(`        params[${pyStr(parsedUrl.pageKey)}] = page_num`);
+        if (hasBody) {
+          if (parsedJsonBody !== null) {
+            lines.push('        payload = dict(base_payload) if isinstance(base_payload, dict) else base_payload');
+            lines.push(`        resp = ${callExpr}, headers=headers, params=params, json=payload, timeout=15)`);
+          } else {
+            lines.push(`        resp = ${callExpr}, headers=headers, params=params, data=raw_body.encode("utf-8"), timeout=15)`);
+          }
+        } else {
+          lines.push(`        resp = ${callExpr}, headers=headers, params=params, timeout=15)`);
+        }
       }
       lines.push('        resp.raise_for_status()');
       lines.push('        data = resp.json() if "json" in resp.headers.get("content-type", "") else resp.text');
