@@ -142,6 +142,15 @@ test('builds repeating list container selector matching multiple cards', () => {
   assert.equal(res.matchCount, 3);
 });
 
+test('resolves a nested list pick to the repeated card', () => {
+  const title = createMockElement('h3', { class: 'title' }, 'One');
+  const card = createMockElement('article', { class: 'result' }, '', [title]);
+  const second = createMockElement('article', { class: 'result' });
+  createMockElement('section', {}, '', [card, second]);
+  assert.equal(Selector.resolveListItem(title), card);
+  assert.equal(Selector.resolveListItem(card), card);
+});
+
 console.log('\n[2] Step Utils & Coalescing Tests');
 
 test('deduplicates consecutive goto to same URL', () => {
@@ -254,7 +263,7 @@ test('exports Playwright Python script correctly', () => {
   assert.ok(code.includes('from playwright.sync_api import sync_playwright'));
   assert.ok(code.includes('page.goto("https://shop.example.com"'));
   assert.ok(code.includes('page.locator("input[name=\\"q\\"]").first.fill("显卡")'));
-  assert.ok(code.includes('page.locator("xpath=//button[normalize-space()=\\"仅看有货\\"]").first.click()'));
+  assert.ok(code.includes('frame_5.locator("xpath=//button[normalize-space()=\\"仅看有货\\"]").first.click()'));
   assert.ok(code.includes('iframe'));
   assert.ok(code.includes('all_inner_texts()'));
   assert.ok(code.includes('get_attribute("href")'));
@@ -267,7 +276,7 @@ test('exports DrissionPage Python script correctly', () => {
   assert.ok(code.includes('page.get("https://shop.example.com")'));
   assert.ok(code.includes('page.ele("css:input[name=\\"q\\"]").input("显卡", clear=True)'));
   assert.ok(code.includes('page.ele("css:input[name=\\"q\\"]").input("\\n")'));
-  assert.ok(code.includes('page.ele("xpath://button[normalize-space()=\\"仅看有货\\"]").click()'));
+  assert.ok(code.includes('frame_5.ele("xpath://button[normalize-space()=\\"仅看有货\\"]").click()'));
   assert.ok(code.includes('page.eles("css:.product-card h3")'));
   assert.ok(code.includes('.attr("href")'));
 });
@@ -426,7 +435,8 @@ test('exports DrissionPage Python with infinite_scroll pagination and CSV save',
   const code = Exporters.exportSteps(sampleSteps, 'drissionpage-python', { pagination });
   assert.ok(code.includes('import csv'));
   assert.ok(code.includes('page.listen.start("/api/feed")'));
-  assert.ok(code.includes('page.scroll.to_bottom()'));
+  assert.match(code, /for round_num[\s\S]*for card in cards:[\s\S]*cards\[0\]\.run_js/);
+  assert.match(code, /container\.scrollTop/);
   assert.ok(code.includes('crawled_data.csv'));
 });
 
@@ -742,7 +752,8 @@ test('URL pagination navigates before setup and skips redundant navigation for e
 test('Playwright JS compiles after two new-tab operations', () => {
   const newTab = { type: 'new_tab', url: 'https://shop.example.com/details' };
   const code = Exporters.exportSteps([sampleSteps[0], newTab, newTab], 'playwright-js');
-  assert.equal(code.match(/context\.pages\(\)/g).length, 2);
+  assert.equal(code.match(/await context\.newPage\(\)/g).length, 3);
+  assert.doesNotMatch(code, /pageCountBefore/);
   new vm.Script(code);
 });
 
@@ -789,6 +800,316 @@ test('URL templates leave nonnumeric business fields and fragments intact', () =
     NetworkUtils.suggestUrlPageTemplate('https://example.com/list?page=details&pageNo=1'),
     'https://example.com/list?page=details&pageNo={page}'
   );
+});
+
+console.log('\n[9] Hardening Regression Tests');
+
+test('preserves password sensitivity when fill steps are merged', () => {
+  const selector = { type: 'css', value: 'input[type="password"]' };
+  const first = StepUtils.appendStep([], {
+    type: 'fill',
+    selector,
+    value: 'first-secret',
+    element: { tagName: 'INPUT', type: 'password' }
+  });
+  const merged = StepUtils.appendStep(first, {
+    type: 'fill',
+    selector,
+    value: 'second-secret'
+  });
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].isSensitive, true);
+  assert.equal(merged[0].masked, true);
+  assert.equal(merged[0].value, '{{PASSWORD}}');
+  assert.ok(!merged[0].label.includes('second-secret'));
+});
+
+test('masks sensitive URL, body, response, and common authentication headers', () => {
+  const req = NetworkUtils.normalizeCapturedRequest(
+    {
+      method: 'POST',
+      url: 'https://api.example.com/items?access_token=url-secret&safe=1',
+      requestHeaders: {
+        'X-Access-Token': 'header-secret',
+        Referer: 'https://app.example.com/?token=referer-secret'
+      },
+      requestBody: JSON.stringify({ password: 'body-secret', safe: 'ok' }),
+      responseContentType: 'application/json',
+      responseBodyPreview: JSON.stringify({ access_token: 'response-secret', safe: true })
+    },
+    { maskPasswords: true }
+  );
+  const serialized = JSON.stringify(req);
+  assert.ok(!serialized.includes('url-secret'));
+  assert.ok(!serialized.includes('header-secret'));
+  assert.ok(!serialized.includes('referer-secret'));
+  assert.ok(!serialized.includes('body-secret'));
+  assert.ok(!serialized.includes('response-secret'));
+  assert.ok(serialized.includes('safe'));
+});
+
+test('does not treat query-string file names or business beacon paths as noise', () => {
+  assert.equal(NetworkUtils.shouldIgnoreRequest({ url: 'https://api.example.com/download?file=report.pdf' }), false);
+  assert.equal(NetworkUtils.shouldIgnoreRequest({ url: 'https://api.example.com/api/beacon-status?page=1' }), false);
+});
+
+test('rejects unsafe methods and URL options in all request exporters', () => {
+  for (const method of ['GET; echo injected', 'GET&OTHER', 'X$VALUE', 'POST|CAT', 'BAD`METHOD']) {
+    const req = { method, url: 'https://api.example.com/items' };
+    assert.match(NetworkUtils.toCurl(req), /^#/);
+    assert.doesNotMatch(NetworkUtils.toPythonRequests(req), /resp = /);
+    assert.doesNotMatch(Exporters.exportSteps([], 'python-requests', { networkRequests: [req] }), /session\./);
+  }
+  assert.match(NetworkUtils.toCurl({ url: '--config=example' }), /^#/);
+});
+
+test('form POST pagination updates the body page field', () => {
+  const req = NetworkUtils.normalizeCapturedRequest({
+    method: 'POST',
+    url: 'https://api.example.com/search',
+    requestHeaders: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    requestBody: 'q=gpu&page=1&tag=a&tag=b',
+    responseContentType: 'application/json',
+    responseBodyPreview: '{"items":[]}'
+  });
+  const code = Exporters.exportSteps([], 'python-requests', {
+    networkRequests: [req],
+    pagination: { enabled: true, mode: 'next_button', startPage: 0, maxPages: 3 }
+  });
+  assert.match(code, /data=.*urlencode|payload\["page"\]|body_params\["page"\]/);
+  assert.doesNotMatch(code, /params\["page"\] = page_num/);
+  assert.match(code, /range\(0, 3\)/);
+});
+
+test('generated JavaScript remains compilable when labels contain line separators', () => {
+  const code = Exporters.exportSteps(
+    [{ type: 'click', label: 'safe\u2028evil\u2029text', selector: { type: 'css', value: '#go' } }],
+    'playwright-js'
+  );
+  assert.doesNotMatch(code, /[\u2028\u2029]/);
+  new vm.Script(code);
+});
+
+test('manifest enables fallback injection for opaque child frames', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'manifest.json'), 'utf8'));
+  const scripts = manifest.content_scripts || [];
+  assert.ok(scripts.length >= 2);
+  assert.ok(scripts.every((entry) => entry.run_at === 'document_start'));
+  assert.ok(scripts.every((entry) => entry.match_origin_as_fallback === true));
+});
+
+test('applies the same page number to matching query and form fields', () => {
+  const request = {
+    method: 'POST', url: 'https://example.com/items?pageIndex=0&tag=a&tag=b&__proto__=ok',
+    bodyKind: 'urlencoded', requestBody: 'q=book&tag=x&tag=y&pageIndex=0'
+  };
+  const generate = () => Exporters.exportSteps([], 'python-requests', {
+    networkRequests: [request], pagination: { enabled: true, startPage: 0, maxPages: 3 }
+  });
+  const code = generate();
+  assert.match(code, /params\["pageIndex"\] = page_num/);
+  assert.match(code, /str\(page_num\) if key == "pageIndex"/);
+  assert.match(code, /"__proto__": "ok"/);
+  assert.match(code, /"tag": \[\s+"a",\s+"b"/);
+  assert.match(code, /\("tag", "x"\), \("tag", "y"\)/);
+  request.requestBody = 'q=book';
+  assert.match(generate(), /params\["pageIndex"\] = page_num/);
+  request.url = 'https://example.com/items';
+  request.bodyKind = 'json';
+  request.requestBody = '[{"filter":{"pageIndex":"0"}}]';
+  assert.match(generate(), /base_payload\[0\]\["filter"\]\["pageIndex"\] = str\(page_num\)/);
+});
+
+test('prevents replay of truncated bodies, legacy placeholders and file uploads', () => {
+  for (const partial of [
+    { bodyTruncated: true }, { bodyKind: 'binary' }, { bodyKind: 'multipart' }, { bodyKind: 'formdata' },
+    { requestBody: 'x'.repeat(4000) + '…' }, { requestBody: 'file=[File:example]' }, { requestBody: '[Blob image/png]' }
+  ]) {
+    const req = { method: 'POST', url: 'https://example.com/file', ...partial };
+    assert.match(NetworkUtils.toCurl(req), /^#/);
+    assert.doesNotMatch(NetworkUtils.toPythonRequests(req), /requests\.post/);
+    for (const enabled of [false, true]) {
+      const script = Exporters.exportSteps([], 'python-requests', { networkRequests: [req], pagination: { enabled } });
+      assert.match(script, /^raise RuntimeError/);
+      assert.doesNotMatch(script, /session\.post/);
+    }
+  }
+});
+
+test('uses distinct required variables for masked values and headers', () => {
+  const request = NetworkUtils.normalizeCapturedRequest({
+    method: 'POST', url: 'https://example.com/items?token=one',
+    requestHeaders: { Authorization: 'two', 'X-API-Key': 'three' },
+    requestBody: '{"profile":{"password":"four"},"limit":10}'
+  });
+  for (const code of [
+    NetworkUtils.toPythonRequests(request),
+    Exporters.exportSteps([], 'python-requests', { networkRequests: [request] }),
+    Exporters.exportSteps([], 'python-requests', { networkRequests: [request], pagination: { enabled: true } })
+  ]) {
+    assert.match(code, /import os/);
+    assert.match(code, /os\.environ\["API_HEADER_AUTHORIZATION"\]/);
+    assert.match(code, /os\.environ\["API_HEADER_X_API_KEY"\]/);
+    assert.match(code, /os\.environ\["API_BODY.*PASSWORD"\]/);
+    assert.doesNotMatch(code, /os\.environ\.get|"\{\{MASKED/);
+  }
+  assert.match(NetworkUtils.toCurl(request), /API_HEADER_AUTHORIZATION:\?/);
+});
+
+test('cleans old labels, embedded URLs and incomplete JSON when masking is enabled', () => {
+  const step = StepUtils.sanitizeStep({
+    type: 'fill', value: 'old-secret', label: 'old-secret', element: { inputType: 'password', text: 'old-secret' },
+    url: 'https://user:old-secret@example.com/path?token=old-secret&tag=a&token=old-secret#access_token=old-secret'
+  });
+  assert.doesNotMatch(JSON.stringify(step), /old-secret/);
+  assert.equal(new URL(step.url).searchParams.getAll('token').length, 2);
+  const request = NetworkUtils.normalizeCapturedRequest({
+    requestBody: '{"password":"old-secret', responseBodyPreview: '{"secret":"old-secret', responseTruncated: true
+  });
+  assert.doesNotMatch(JSON.stringify(request), /old-secret/);
+  assert.equal(request.responseTruncated, true);
+});
+
+test('preserves distinct frame paths and switches back to the top page', () => {
+  const fill = { type: 'fill', selector: { type: 'css', value: '#x' }, frameUrl: 'about:srcdoc', isTopFrame: false };
+  const a = { ...fill, framePath: ['#a'] };
+  const b = { ...fill, framePath: ['#b'] };
+  assert.equal(StepUtils.appendStep([a], b).length, 2);
+  assert.equal(StepUtils.appendStep([a], { ...a, framePath: ['#a'] }).length, 1);
+  const steps = [a, b, { type: 'click', selector: { type: 'css', value: '#top' } }];
+  assert.match(Exporters.exportSteps(steps, 'playwright-python'), /page\.frame_locator\("#a"\)/);
+  assert.match(Exporters.exportSteps(steps, 'playwright-js'), /page\.frameLocator\("#b"\)/);
+  assert.match(Exporters.exportSteps(steps, 'drissionpage-python'), /page\.get_frame\("css:#a"\)/);
+  assert.match(Exporters.exportSteps(steps, 'selenium-python'), /"#b"[\s\S]*default_content\(\)[\s\S]*"#top"/);
+});
+
+test('requires secrets for masked browser navigation, pagination templates and password input', () => {
+  const url = 'https://example.com/?token=%7B%7BMASKED%7D%7D';
+  const steps = [{ type: 'goto', url }, { type: 'fill', value: '{{PASSWORD}}', selector: { type: 'css', value: '#pw' } }];
+  const meta = { pagination: { enabled: true, mode: 'url_param', urlTemplate: url + '&page={page}' } };
+  for (const format of ['playwright-python', 'drissionpage-python', 'selenium-python', 'playwright-js']) {
+    const script = Exporters.exportSteps(steps, format, meta);
+    assert.match(script, /SITE_PASSWORD/);
+    assert.match(script, /SITE_URL_1/);
+    assert.match(script, /SITE_URL_TEMPLATE/);
+    assert.doesNotMatch(script, /%7BMASKED|\{\{PASSWORD\}\}|environ\.get/);
+    if (format === 'playwright-js') new vm.Script(script);
+    else assert.match(script, /import os/);
+  }
+});
+
+test('arms multiple captures before an action and saves them during console pagination', () => {
+  const steps = [{ type: 'click', selector: { type: 'css', value: '#go' } },
+    { type: 'extract', selector: { type: 'css', value: '.name' } },
+    { type: 'api_capture', urlPattern: '/items' }, { type: 'api_capture', urlPattern: '/counts' }];
+  const meta = { pagination: { enabled: true, outputFormat: 'console' } };
+  const js = Exporters.exportSteps(steps, 'playwright-js', meta);
+  const dp = Exporters.exportSteps(steps, 'drissionpage-python', meta);
+  assert.match(js, /waitForResponse.*items[\s\S]+waitForResponse.*counts[\s\S]+#go/);
+  assert.match(js, /require\('fs'\)/);
+  assert.match(dp, /listen\.start\(pending[\s\S]+#go[\s\S]+listen\.wait/);
+  assert.equal(dp.match(/listen\.start/g).length, 1);
+  for (const script of [js, dp, Exporters.exportSteps(steps, 'playwright-python', meta)]) {
+    assert.match(script, /crawled_api_responses\.json/);
+  }
+  const selenium = Exporters.exportSteps(steps, 'selenium-python', meta);
+  assert.match(selenium, /Network.enable[\s\S]*Network.getResponseBody[\s\S]*#go[\s\S]*collect_api\(pending\)/);
+  assert.match(selenium, /crawled_api_responses\.json/);
+  new vm.Script(js);
+});
+
+test('attaches to the popup triggered by a click instead of creating a duplicate tab', () => {
+  const steps = [{ type: 'click', selector: { type: 'css', value: '#open' } },
+    { type: 'new_tab', url: 'https://example.com/popup' }];
+  const js = Exporters.exportSteps(steps, 'playwright-js');
+  assert.match(js, /waitForEvent\('popup'[\s\S]*#open[\s\S]*page = await pendingPopup/);
+  assert.equal(js.match(/context\.newPage/g).length, 1);
+  assert.match(Exporters.exportSteps(steps, 'playwright-python'), /expect_popup[\s\S]+#open[\s\S]+page = popup\.value/);
+  assert.match(Exporters.exportSteps(steps, 'selenium-python'), /previous_handles[\s\S]*#open[\s\S]*switch_to.window/);
+  new vm.Script(js);
+});
+
+test('preserves non-sensitive truncated JSON previews while still masking truncated sensitive JSON', () => {
+  const safeLong = JSON.stringify({ items: Array.from({ length: 80 }, (_, i) => ({ id: i, title: 'item-' + i + '-padding' })) }).slice(0, 2500) + '…';
+  const safeRec = NetworkUtils.normalizeCapturedRequest({
+    method: 'GET',
+    url: 'https://api.example.com/list',
+    responseContentType: 'application/json',
+    responseBodyPreview: safeLong,
+    responseTruncated: true
+  });
+  assert.equal(safeRec.isJson, true);
+  assert.equal(safeRec.jsonSummary, 'JSON (已截断预览)');
+  assert.ok(safeRec.responseBodyPreview.includes('item-0-padding'));
+  assert.notEqual(safeRec.responseBodyPreview, '{{MASKED}}');
+
+  const secretLong = '{"items":[{"id":1}],"access_token":"very-secret-value-' + 'x'.repeat(2600);
+  const secretRec = NetworkUtils.normalizeCapturedRequest({
+    method: 'GET',
+    url: 'https://api.example.com/auth-list',
+    responseContentType: 'application/json',
+    responseBodyPreview: secretLong.slice(0, 2500) + '…',
+    responseTruncated: true
+  });
+  assert.equal(secretRec.responseBodyPreview, '{{MASKED}}');
+  assert.equal(secretRec.isJson, true);
+  assert.equal(secretRec.jsonSummary, 'JSON (已截断且已脱敏)');
+  assert.equal(NetworkUtils.summarizeJson('{{MASKED}}').isJson, false);
+});
+
+test('does not URL-encode multiline plain text or hide legacy file upload placeholders', () => {
+  const textRec = NetworkUtils.normalizeCapturedRequest({
+    method: 'GET',
+    url: 'https://api.example.com/config',
+    responseContentType: 'text/plain',
+    responseBodyPreview: 'foo=bar\nbaz=123'
+  });
+  assert.equal(textRec.responseBodyPreview, 'foo=bar\nbaz=123');
+
+  const legacyFile = NetworkUtils.normalizeCapturedRequest({
+    method: 'POST',
+    url: 'https://api.example.com/upload',
+    requestBody: 'password=secret&file=[File:report.pdf]'
+  });
+  assert.ok(!legacyFile.requestBody.includes('secret'));
+  assert.ok(legacyFile.requestBody.includes('[File:report.pdf]'));
+  assert.equal(NetworkUtils.isReplayableRequest(legacyFile), false);
+  assert.equal(NetworkUtils.isReplayableRequest({
+    method: 'POST',
+    url: 'https://api.example.com/upload',
+    requestBody: 'file=%5BFile%3Areport.pdf%5D'
+  }), false);
+});
+
+test('re-arms API listeners across new_tab switches and guards Selenium CDP response body errors', () => {
+  const steps = [
+    { type: 'goto', url: 'https://example.com' },
+    { type: 'new_tab', url: 'https://example.com/list' },
+    { type: 'api_capture', urlPattern: '/api/list' }
+  ];
+  const meta = { pagination: { enabled: true, mode: 'next_button', listenApiPattern: '/api/page' } };
+
+  const pwPy = Exporters.exportSteps(steps, 'playwright-python', meta);
+  assert.match(pwPy, /context\.expect_event\("response"[\s\S]*context\.new_page\(\)/);
+
+  const pwJs = Exporters.exportSteps(steps, 'playwright-js', meta);
+  assert.match(pwJs, /context\.waitForEvent\('response'[\s\S]*context\.newPage\(\)/);
+  new vm.Script(pwJs);
+
+  const dpPy = Exporters.exportSteps(steps, 'drissionpage-python', meta);
+  assert.match(dpPy, /page = page\.browser\.new_tab\(\)\s+page\.listen\.start\(pending, method=True\)\s+page\.get\("https:\/\/example\.com\/list"\)/);
+  assert.match(dpPy, /pending\.remove\(matched\)[\s\S]*page\.listen\.start\("\/api\/page"\)/);
+
+  const dpPopupPagination = Exporters.exportSteps([
+    { type: 'goto', url: 'https://example.com' },
+    { type: 'click', selector: { type: 'css', value: '#open' } },
+    { type: 'new_tab', url: 'https://example.com/list' }
+  ], 'drissionpage-python', meta);
+  assert.match(dpPopupPagination, /page = page\.browser\.get_tab\(popup_id\)\s+page\.listen\.start\("\/api\/page"\)/);
+
+  const selPy = Exporters.exportSteps(steps, 'selenium-python', meta);
+  assert.match(selPy, /new_window\('tab'\)\s+driver\.execute_cdp_cmd\("Network\.enable", \{\}\)\s+driver\.get/);
+  assert.match(selPy, /try:\s+result = driver\.execute_cdp_cmd\("Network\.getResponseBody"[\s\S]*except Exception:/);
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed.`);

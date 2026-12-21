@@ -24,6 +24,8 @@
   let toastTimer = null;
   let lastStepsSig = '';
   let lastNetSig = '';
+  let settingsUpdateSeq = 0;
+  let paginationUpdateSeq = 0;
 
   function computeStepsSig(steps) {
     if (!Array.isArray(steps)) return '0';
@@ -119,7 +121,10 @@
   const toastEl = document.getElementById('toast');
 
   function sendMsg(payload) {
-    return chrome.runtime.sendMessage(payload).catch(() => ({ ok: false }));
+    return chrome.runtime.sendMessage(payload).catch((err) => ({
+      ok: false,
+      error: (err && err.message) || '无法连接录制服务'
+    }));
   }
 
   function showToast(text) {
@@ -129,6 +134,52 @@
     toastTimer = setTimeout(() => {
       toastEl.classList.add('hidden');
     }, 1800);
+  }
+
+  function getResponseError(res, fallback) {
+    const error = res && typeof res.error === 'string' ? res.error.trim() : '';
+    return error || fallback;
+  }
+
+  function normalizeStartPage(value) {
+    const fallback = StepUtils.DEFAULT_PAGINATION.startPage;
+    if (value == null || value === '') return fallback;
+    const number = Number(value);
+    if (!Number.isFinite(number)) return fallback;
+    return Math.max(0, Math.trunc(number));
+  }
+
+  function ensureReplayableRequest(req, actionLabel) {
+    if (req && req.url && NetworkUtils.isReplayableRequest(req)) return true;
+    showToast(`请求不可重放（截断、文件/二进制或非法请求头），已阻止${actionLabel}`);
+    return false;
+  }
+
+  function hasMaskedPlaceholders(req) {
+    return [req.url, req.requestBody, ...Object.values(req.requestHeaders || {})].some(NetworkUtils.hasMaskedValue);
+  }
+
+  function detectRequestPageParam(req) {
+    const query = Object.fromEntries(new URL(req.url).searchParams);
+    const key = NetworkUtils.findPageKey(query);
+    if (key) return { source: 'query', path: [key], value: query[key] };
+    if (!req.requestBody) return null;
+    const form = NetworkUtils.isUrlEncoded(req);
+    try {
+      const body = form ? Object.fromEntries(new URLSearchParams(req.requestBody)) : JSON.parse(req.requestBody);
+      const path = NetworkUtils.findPagePath(body);
+      if (!path) return null;
+      return { source: form ? 'form' : 'json', path, value: path.reduce((obj, part) => obj[part], body) };
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function describePageParam(pageInfo) {
+    if (!pageInfo) return '';
+    const sourceLabel = pageInfo.source === 'query' ? 'query' : pageInfo.source === 'form' ? '表单' : 'JSON';
+    const pathLabel = pageInfo.path.join('.');
+    return `（识别到 ${sourceLabel} ${pathLabel}=${String(pageInfo.value)}）`;
   }
 
   function escapeHtml(str) {
@@ -222,9 +273,10 @@
 
   function renderPagination() {
     const pg = Object.assign({}, StepUtils.DEFAULT_PAGINATION, currentState.pagination || {});
+    const startPage = normalizeStartPage(pg.startPage);
     pgEnabled.checked = Boolean(pg.enabled);
     pgMode.value = pg.mode || 'next_button';
-    pgStartPage.value = pg.startPage || 1;
+    pgStartPage.value = startPage;
     pgMaxPages.value = pg.maxPages || 5;
     pgWaitMs.value = pg.waitAfterPageMs || 1500;
     if (document.activeElement !== pgNextBtnSelector) {
@@ -260,7 +312,7 @@
     pgActiveBanner.classList.toggle('hidden', !pg.enabled);
     if (pg.enabled) {
       const apiHint = pg.listenApiPattern ? ` · 监听 ${pg.listenApiPattern}` : '';
-      pgBannerText.textContent = `↻ 翻页循环: ${modeLabels[pg.mode] || pg.mode} · 最多 ${pg.maxPages} 页${apiHint}`;
+      pgBannerText.textContent = `↻ 翻页循环: ${modeLabels[pg.mode] || pg.mode} · 起始页 ${startPage} · 最多 ${pg.maxPages} 页${apiHint}`;
     }
   }
 
@@ -419,7 +471,9 @@
       group.className = 'field-group';
       group.innerHTML = `
         <label class="field-label"><span>${step.type === 'fill' ? '输入内容' : '选项值 (value)'}</span></label>
-        <input class="text-input" data-field="value" value="${escapeHtml(step.value || '')}" />
+        <input class="text-input" data-field="value" value="${escapeHtml(step.value || '')}"
+          ${step.masked && currentState.settings.maskPasswords ? 'readonly' : ''} />
+        ${step.masked && currentState.settings.maskPasswords ? '<span>回放时从环境变量 SITE_PASSWORD 读取密码</span>' : ''}
       `;
       editor.appendChild(group);
     }
@@ -486,14 +540,24 @@
         return;
       }
       if (action === 'set-next' && step.selector) {
-        sendMsg({
+        const res = await sendMsg({
           type: 'UPDATE_PAGINATION',
           pagination: {
             enabled: true,
             mode: 'next_button',
-            nextButtonSelector: step.selector
+            nextButtonSelector: {
+              ...step.selector,
+              framePath: step.framePath,
+              frameUrl: step.isTopFrame === false ? step.frameUrl : undefined
+            }
           }
         });
+        if (!res?.ok || !res.state) {
+          showToast(getResponseError(res, '翻页按钮设置失败，请重试'));
+          return;
+        }
+        currentState = res.state;
+        renderAll({ force: true });
         paginationDrawer.classList.remove('hidden');
         showToast('已将该按钮设为翻页「下一页」按钮');
         return;
@@ -540,7 +604,7 @@
         const res = await sendMsg({ type: 'UPDATE_STEP', stepId: step.id, patch });
         actionBtn.disabled = false;
         if (!res?.ok || !res.state) {
-          showToast('步骤保存失败，请重试');
+          showToast(getResponseError(res, '步骤保存失败，请重试'));
           return;
         }
         if (expandedStepId === step.id) {
@@ -625,17 +689,39 @@
           <button type="button" class="btn btn-primary btn-sm" data-act="add-step">+ 加入拦截步骤</button>
           <button type="button" class="btn btn-extract btn-sm" data-act="bind-pg">绑定为翻页接口</button>
         `;
-        actionBar.addEventListener('click', (e) => {
+        actionBar.addEventListener('click', async (e) => {
           const btn = e.target.closest('button[data-act]');
           if (!btn) return;
           const act = btn.getAttribute('data-act');
           if (act === 'curl') {
-            copyText(NetworkUtils.toCurl(req), '已复制 cURL 命令');
+            if (!ensureReplayableRequest(req, '复制 cURL')) return;
+            const curl = NetworkUtils.toCurl(req);
+            if (!curl) {
+              showToast('生成 cURL 失败');
+              return;
+            }
+            await copyText(
+              curl,
+              hasMaskedPlaceholders(req)
+                ? '已复制 cURL，请先设置命令中的环境变量'
+                : '已复制 cURL 命令'
+            );
           } else if (act === 'pyreq') {
-            copyText(NetworkUtils.toPythonRequests(req), '已复制 Python requests 代码');
+            if (!ensureReplayableRequest(req, '复制 Python requests 代码')) return;
+            const code = NetworkUtils.toPythonRequests(req);
+            if (!code) {
+              showToast('生成 Python requests 代码失败');
+              return;
+            }
+            await copyText(
+              code,
+              hasMaskedPlaceholders(req)
+                ? '请求含脱敏占位符，已复制 Python 代码（请设置必填环境变量）'
+                : '已复制 Python requests 代码'
+            );
           } else if (act === 'add-step') {
             const pattern = NetworkUtils.extractUrlPattern(req.url);
-            sendMsg({
+            const res = await sendMsg({
               type: 'ADD_MANUAL_STEP',
               step: {
                 type: 'api_capture',
@@ -645,18 +731,41 @@
                 timestamp: Date.now()
               }
             });
+            if (!res?.ok || !res.state) {
+              showToast(getResponseError(res, '添加接口拦截步骤失败，请重试'));
+              return;
+            }
+            currentState = res.state;
+            renderAll();
             showToast(`已添加接口拦截步骤: ${pattern}`);
           } else if (act === 'bind-pg') {
+            if (!ensureReplayableRequest(req, '绑定为翻页接口')) return;
             const pattern = NetworkUtils.extractUrlPattern(req.url);
-            sendMsg({
-              type: 'UPDATE_PAGINATION',
-              pagination: {
-                enabled: true,
-                listenApiPattern: pattern,
-                boundRequestId: req.id
+            const pageInfo = detectRequestPageParam(req);
+            const paginationPatch = {
+              enabled: true,
+              listenApiPattern: pattern,
+              boundRequestId: req.id
+            };
+            if (pageInfo && pageInfo.value != null) {
+              const detectedPage = Number(pageInfo.value);
+              if (detectedPage === 0) {
+                paginationPatch.startPage = 0;
+              } else if (detectedPage >= 1 && normalizeStartPage(currentState.pagination?.startPage) === 0) {
+                paginationPatch.startPage = 1;
               }
+            }
+            const res = await sendMsg({
+              type: 'UPDATE_PAGINATION',
+              pagination: paginationPatch
             });
-            showToast(`已绑定翻页监听接口: ${pattern}`);
+            if (!res?.ok || !res.state) {
+              showToast(getResponseError(res, '翻页接口绑定失败，请重试'));
+              return;
+            }
+            currentState = res.state;
+            renderAll({ force: true });
+            showToast(`已绑定翻页监听接口: ${pattern}${describePageParam(pageInfo)}`);
           }
         });
         detail.appendChild(actionBar);
@@ -683,7 +792,7 @@
           const bGroup = document.createElement('div');
           bGroup.className = 'field-group';
           bGroup.innerHTML = `
-            <div class="field-label">请求体 (Body)</div>
+            <div class="field-label">请求体 (Body)${req.bodyTruncated ? ' · 已截断' : ''}</div>
             <pre class="net-code">${escapeHtml(prettyPreview(req.requestBody))}</pre>
           `;
           detail.appendChild(bGroup);
@@ -692,7 +801,7 @@
         const rGroup = document.createElement('div');
         rGroup.className = 'field-group';
         rGroup.innerHTML = `
-          <div class="field-label"><span>响应预览</span><span>${escapeHtml(req.responseContentType || '')}</span></div>
+          <div class="field-label"><span>响应预览${req.responseTruncated ? ' · 已截断' : ''}</span><span>${escapeHtml(req.responseContentType || '')}</span></div>
           <pre class="net-code">${escapeHtml(prettyPreview(req.responseBodyPreview || '(空响应体)'))}</pre>
         `;
         detail.appendChild(rGroup);
@@ -755,86 +864,117 @@
     renderAll({ force: true });
   }
 
-  function pushPaginationUpdate() {
+  function paginationSelector(value, previous) {
+    if (!value) return null;
+    if (previous?.value === value) return previous;
+    const type = value.startsWith('/') || value.startsWith('(') ? 'xpath' : 'css';
+    return { type, value };
+  }
+
+  async function pushPaginationUpdate() {
+    const seq = ++paginationUpdateSeq;
     const nextVal = pgNextBtnSelector.value.trim();
     const itemVal = pgItemSelector.value.trim();
-    sendMsg({
+    const res = await sendMsg({
       type: 'UPDATE_PAGINATION',
       pagination: {
         enabled: pgEnabled.checked,
         mode: pgMode.value,
-        startPage: Math.max(1, Number(pgStartPage.value) || 1),
-        maxPages: Math.max(1, Number(pgMaxPages.value) || 5),
-        waitAfterPageMs: Math.max(100, Number(pgWaitMs.value) || 1500),
-        nextButtonSelector: nextVal
-          ? { type: nextVal.startsWith('/') || nextVal.startsWith('(') ? 'xpath' : 'css', value: nextVal }
-          : null,
-        itemSelector: itemVal
-          ? { type: itemVal.startsWith('/') || itemVal.startsWith('(') ? 'xpath' : 'css', value: itemVal }
-          : null,
+        startPage: normalizeStartPage(pgStartPage.value),
+        maxPages: Math.min(500, Math.max(1, Math.trunc(Number(pgMaxPages.value) || 5))),
+        waitAfterPageMs: Math.max(100, Math.trunc(Number(pgWaitMs.value) || 1500)),
+        nextButtonSelector: paginationSelector(nextVal, currentState.pagination.nextButtonSelector),
+        itemSelector: paginationSelector(itemVal, currentState.pagination.itemSelector),
         urlTemplate: pgUrlTemplate.value.trim(),
         listenApiPattern: pgListenApi.value.trim(),
         outputFormat: pgOutputFormat.value
       }
     });
+    if (seq !== paginationUpdateSeq) return;
+    if (!res?.ok || !res.state) {
+      renderPagination();
+      showToast(getResponseError(res, '翻页设置保存失败，请重试'));
+      return;
+    }
+    currentState = res.state;
+    renderAll();
   }
 
   // Event Bindings
   startBtn.addEventListener('click', async () => {
+    startBtn.disabled = true;
     const res = await sendMsg({ type: 'START_RECORDING' });
-    if (res && res.state) {
-      currentState = res.state;
-      renderAll();
+    startBtn.disabled = false;
+    if (!res?.ok || !res.state) {
+      showToast(getResponseError(res, '开始录制失败，请确认当前标签页支持录制'));
+      return;
     }
+    currentState = res.state;
+    renderAll({ force: true });
+    showToast('已开始录制');
   });
 
   pauseBtn.addEventListener('click', async () => {
     const res = await sendMsg({ type: 'PAUSE_RECORDING' });
-    if (res && res.state) {
-      currentState = res.state;
-      renderAll();
+    if (!res?.ok || !res.state) {
+      showToast(getResponseError(res, '暂停录制失败，请重试'));
+      return;
     }
+    currentState = res.state;
+    renderAll();
+    showToast(res.warning ? `已暂停录制（${res.warning}）` : '已暂停录制');
   });
 
   resumeBtn.addEventListener('click', async () => {
     const res = await sendMsg({ type: 'RESUME_RECORDING' });
-    if (res && res.state) {
-      currentState = res.state;
-      renderAll();
+    if (!res?.ok || !res.state) {
+      showToast(getResponseError(res, '继续录制失败，请重试'));
+      return;
     }
+    currentState = res.state;
+    renderAll();
+    showToast('已继续录制');
   });
 
   stopBtn.addEventListener('click', async () => {
     const res = await sendMsg({ type: 'STOP_RECORDING' });
-    if (res && res.state) {
-      currentState = res.state;
-      renderAll();
-      showToast('已停止录制，可切换到导出脚本');
+    if (!res?.ok || !res.state) {
+      showToast(getResponseError(res, '停止录制失败，请重试'));
+      return;
     }
+    currentState = res.state;
+    renderAll();
+    showToast(res.warning ? `已停止录制（${res.warning}）` : '已停止录制，可切换到导出脚本');
   });
 
   pickBtn.addEventListener('click', async () => {
     const res = await sendMsg({ type: 'TOGGLE_PICK_MODE', pickTarget: 'extract' });
-    if (res && res.state) {
-      currentState = res.state;
-      renderAll();
+    if (!res?.ok || !res.state) {
+      showToast(getResponseError(res, '切换标记采集模式失败，请重试'));
+      return;
     }
+    currentState = res.state;
+    renderAll();
   });
 
   pickNextBtn.addEventListener('click', async () => {
     const res = await sendMsg({ type: 'TOGGLE_PICK_MODE', pickTarget: 'next_button' });
-    if (res && res.state) {
-      currentState = res.state;
-      renderAll();
+    if (!res?.ok || !res.state) {
+      showToast(getResponseError(res, '选择下一页按钮失败，请重试'));
+      return;
     }
+    currentState = res.state;
+    renderAll();
   });
 
   pickListItemBtn.addEventListener('click', async () => {
     const res = await sendMsg({ type: 'TOGGLE_PICK_MODE', pickTarget: 'list_item' });
-    if (res && res.state) {
-      currentState = res.state;
-      renderAll();
+    if (!res?.ok || !res.state) {
+      showToast(getResponseError(res, '选择列表项失败，请重试'));
+      return;
     }
+    currentState = res.state;
+    renderAll();
   });
 
   addWaitBtn.addEventListener('click', async () => {
@@ -842,11 +982,13 @@
       type: 'ADD_MANUAL_STEP',
       step: { type: 'wait', durationMs: 2000, timestamp: Date.now() }
     });
-    if (res && res.state) {
-      currentState = res.state;
-      renderAll();
-      showToast('已插入 2000ms 等待');
+    if (!res?.ok || !res.state) {
+      showToast(getResponseError(res, '插入等待步骤失败，请重试'));
+      return;
     }
+    currentState = res.state;
+    renderAll();
+    showToast('已插入 2000ms 等待');
   });
 
   paginationToggleBtn.addEventListener('click', () => {
@@ -874,21 +1016,25 @@
     if (!currentState.steps || currentState.steps.length === 0) return;
     expandedStepId = null;
     const res = await sendMsg({ type: 'CLEAR_STEPS' });
-    if (res && res.state) {
-      currentState = res.state;
-      renderAll({ force: true });
-      showToast('已清空操作步骤');
+    if (!res?.ok || !res.state) {
+      showToast(getResponseError(res, '清空操作步骤失败，请重试'));
+      return;
     }
+    currentState = res.state;
+    renderAll({ force: true });
+    showToast('已清空操作步骤');
   });
 
   clearNetBtn.addEventListener('click', async () => {
     expandedNetId = null;
     const res = await sendMsg({ type: 'CLEAR_NETWORK' });
-    if (res && res.state) {
-      currentState = res.state;
-      renderAll({ force: true });
-      showToast('已清空抓包列表');
+    if (!res?.ok || !res.state) {
+      showToast(getResponseError(res, '清空抓包列表失败，请重试'));
+      return;
     }
+    currentState = res.state;
+    renderAll({ force: true });
+    showToast('已清空抓包列表');
   });
 
   netSearchInput.addEventListener('input', renderNetwork);
@@ -900,8 +1046,9 @@
     settingsToggleBtn.classList.toggle('active', !isHidden);
   });
 
-  function pushSettingsUpdate() {
-    sendMsg({
+  async function pushSettingsUpdate() {
+    const seq = ++settingsUpdateSeq;
+    const res = await sendMsg({
       type: 'UPDATE_SETTINGS',
       settings: {
         captureNetwork: optCaptureNetwork.checked,
@@ -912,6 +1059,15 @@
         showFloatingHud: optShowFloatingHud.checked
       }
     });
+    if (seq !== settingsUpdateSeq) return;
+    if (!res?.ok || !res.state) {
+      renderSettings();
+      showToast(getResponseError(res, '录制设置保存失败，请重试'));
+      return;
+    }
+    currentState = res.state;
+    renderAll({ force: true });
+    showToast('录制设置已保存');
   }
 
   [
@@ -956,17 +1112,21 @@
   });
 
   chrome.runtime.onMessage.addListener((message) => {
+    if (message?.type === 'PANEL_SAVE_ERROR') showToast(`抓包保存失败，${message.error}`);
     if (message && message.type === 'PANEL_STATE_UPDATE' && message.state) {
+      const maskingChanged = currentState.settings.maskPasswords !== message.state.settings.maskPasswords;
       currentState = message.state;
-      renderAll();
+      renderAll({ force: maskingChanged });
     }
   });
 
   initFormatSelect();
   sendMsg({ type: 'GET_STATE' }).then((res) => {
-    if (res && res.state) {
-      currentState = res.state;
-      renderAll({ force: true });
+    if (!res?.ok || !res.state) {
+      showToast(getResponseError(res, '读取录制状态失败'));
+      return;
     }
+    currentState = res.state;
+    renderAll({ force: true });
   });
 })();

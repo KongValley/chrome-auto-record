@@ -20,7 +20,7 @@
   })();
 
   const HOST_ID = '__crawler-auto-record-root__';
-  const BRIDGE_SOURCE = '__CRAWLER_AUTO_RECORD_BRIDGE__';
+  const CONNECT_EVENT = '__crawler_auto_record_connect__';
   const CONTROL_KEYS = new Set(['Enter', 'Escape', 'Tab', 'ArrowDown', 'ArrowUp']);
 
   let state = {
@@ -29,6 +29,7 @@
     pickTarget: 'extract', // 'extract' | 'next_button' | 'list_item'
     stepCount: 0,
     extractCount: 0,
+    extractFieldNames: [],
     networkCount: 0,
     settings: {
       recordScroll: false,
@@ -41,70 +42,66 @@
     }
   };
 
-  function getTargetOrigin() {
-    try {
-      if (window.location && window.location.origin && window.location.origin !== 'null') {
-        return window.location.origin;
-      }
-    } catch (_err) {
-      // ignore
-    }
-    return '*';
-  }
+  const channel = new MessageChannel();
+  window.dispatchEvent(new MessageEvent(CONNECT_EVENT, { ports: [channel.port2] }));
+  let bridgeRevision = 0;
+  let previousRecordingId;
+  let previousEnabled;
 
   function syncNetworkBridge() {
-    const enabled =
-      state.status === 'recording' &&
-      (!state.settings || state.settings.captureNetwork !== false);
-    try {
-      window.postMessage(
-        {
-          source: BRIDGE_SOURCE,
-          type: 'SET_NET_CAPTURE',
-          enabled,
-          ignoreStaticNetwork: state.settings?.ignoreStaticNetwork !== false
-        },
-        getTargetOrigin()
-      );
-    } catch (_err) {
-      // ignore
-    }
+    const enabled = state.status === 'recording' && state.settings.captureNetwork !== false;
+    if (previousRecordingId !== state.recordingId || previousEnabled !== enabled) bridgeRevision++;
+    previousRecordingId = state.recordingId;
+    previousEnabled = enabled;
+    channel.port1.postMessage({
+      enabled,
+      revision: bridgeRevision,
+      ignoreStaticNetwork: state.settings.ignoreStaticNetwork !== false
+    });
   }
 
-  function isValidCapturedPayload(payload) {
-    if (!payload || typeof payload !== 'object') return false;
-    if (typeof payload.url !== 'string' || payload.url.length === 0 || payload.url.length > 4096) return false;
-    if (payload.kind !== 'fetch' && payload.kind !== 'xhr') return false;
-    if (typeof payload.method !== 'string' || payload.method.length > 16) return false;
-    return true;
-  }
-
-  window.addEventListener('message', (event) => {
-    if (event.source !== window) return;
-    const msg = event.data;
-    if (!msg || msg.source !== BRIDGE_SOURCE) return;
-    if (msg.type === 'NET_CAPTURED' && isValidCapturedPayload(msg.payload)) {
-      if (state.status !== 'recording') return;
-      if (state.settings && state.settings.captureNetwork === false) return;
-      safeSendMessage({
-        type: 'RECORD_NETWORK',
-        request: {
-          kind: msg.payload.kind,
-          method: msg.payload.method,
-          url: msg.payload.url,
-          pageUrl: typeof msg.payload.pageUrl === 'string' ? msg.payload.pageUrl.slice(0, 2048) : window.location.href,
-          requestHeaders: msg.payload.requestHeaders && typeof msg.payload.requestHeaders === 'object' ? msg.payload.requestHeaders : {},
-          requestBody: typeof msg.payload.requestBody === 'string' ? msg.payload.requestBody.slice(0, 4100) : '',
-          status: Number(msg.payload.status) || 0,
-          responseContentType: typeof msg.payload.responseContentType === 'string' ? msg.payload.responseContentType.slice(0, 256) : '',
-          responseBodyPreview: typeof msg.payload.responseBodyPreview === 'string' ? msg.payload.responseBodyPreview.slice(0, 2600) : '',
-          responseSize: Number(msg.payload.responseSize) || 0,
-          durationMs: Number(msg.payload.durationMs) || 0,
-          timestamp: Number(msg.payload.timestamp) || Date.now()
-        }
-      });
+  channel.port1.onmessage = ({ data: request }) => {
+    if (request && request.probe != null) {
+      if (chrome && chrome.runtime && chrome.runtime.id) {
+        channel.port1.postMessage({ probeAck: request.probe });
+      } else {
+        channel.port1.postMessage({ disconnect: true });
+        channel.port1.close();
+      }
+      return;
     }
-  });
+    if (state.status !== 'recording' || state.settings.captureNetwork === false) return;
+    if (request?.revision !== bridgeRevision || !['fetch', 'xhr'].includes(request.kind)) return;
+    if (typeof request.url !== 'string' || request.url.length > 8192 || !/^https?:\/\//i.test(request.url)) return;
+    if (typeof request.method !== 'string' || request.method.length > 32) return;
+    const headers = request.requestHeaders;
+    if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return;
+    const entries = Object.entries(headers);
+    if (entries.length > 80 || entries.some(([key, value]) =>
+      key.length > 256 || typeof value !== 'string' || value.length > 4096)) return;
+    const bounded = (value, limit) => typeof value === 'string' ? value.slice(0, limit) : '';
+    safeSendMessage({
+      type: 'RECORD_NETWORK',
+      recordingId: state.recordingId,
+      request: {
+        kind: request.kind,
+        method: request.method,
+        url: request.url,
+        pageUrl: bounded(request.pageUrl, 8192),
+        requestHeaders: headers,
+        requestBody: bounded(request.requestBody, 4001),
+        bodyKind: bounded(request.bodyKind, 20),
+        bodyTruncated: !!request.bodyTruncated || request.requestBody?.length > 4000,
+        status: Number(request.status) || 0,
+        responseContentType: bounded(request.responseContentType, 256),
+        responseBodyPreview: bounded(request.responseBodyPreview, 2501),
+        responseTruncated: !!request.responseTruncated || request.responseBodyPreview?.length > 2500,
+        responseSize: Number(request.responseSize) || 0,
+        durationMs: Number(request.durationMs) || 0,
+        timestamp: Number(request.timestamp) || Date.now()
+      }
+    });
+  };
 
   let isComposing = false;
   let pendingInput = null;
@@ -128,13 +125,6 @@
     if (typeof event.composedPath === 'function') {
       const path = event.composedPath();
       if (path.includes(uiHost)) return true;
-    }
-    let node = event.target;
-    while (node) {
-      if (node === uiHost || (node.getAttribute && node.getAttribute('data-auto-record-ignore') === 'true')) {
-        return true;
-      }
-      node = node.parentNode;
     }
     return false;
   }
@@ -301,6 +291,7 @@
         <button class="ar-btn danger" data-action="stop">停止</button>
       `;
       hudEl.addEventListener('click', (e) => {
+        if (!e.isTrusted) return;
         e.stopPropagation();
         const btn = e.target.closest('button[data-action]');
         if (!btn) return;
@@ -310,7 +301,6 @@
         } else if (action === 'pause') {
           safeSendMessage({ type: state.status === 'paused' ? 'RESUME_RECORDING' : 'PAUSE_RECORDING' });
         } else if (action === 'stop') {
-          flushPendingInput();
           safeSendMessage({ type: 'STOP_RECORDING' });
         }
       });
@@ -333,6 +323,10 @@
 
   function updateHud() {
     if (!IS_TOP_FRAME) return;
+    if (!document.documentElement) {
+      document.addEventListener('DOMContentLoaded', updateHud, { once: true });
+      return;
+    }
     const shouldShow =
       (state.status === 'recording' || state.status === 'paused') &&
       state.settings &&
@@ -435,12 +429,34 @@
     return false;
   }
 
+  function isFileInputElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    return (el.tagName || '').toUpperCase() === 'INPUT' && String(el.type || '').toLowerCase() === 'file';
+  }
+
   function getTextInputValue(el) {
     if (!el) return '';
     if (el.isContentEditable) {
       return el.innerText || el.textContent || '';
     }
     return el.value != null ? String(el.value) : '';
+  }
+
+  function getFramePath() {
+    if (IS_TOP_FRAME) return [];
+    const path = [];
+    let current = window;
+    try {
+      while (current !== current.top) {
+        const frame = current.frameElement;
+        if (!frame) return null;
+        path.unshift(Selector.buildUniqueCssPath(frame, frame.ownerDocument));
+        current = current.parent;
+      }
+      return path;
+    } catch (_err) {
+      return null;
+    }
   }
 
   function buildBaseStep(type, el, extra) {
@@ -455,6 +471,7 @@
         selectors: selectorData.candidates,
         element: elementInfo,
         isTopFrame: IS_TOP_FRAME,
+        framePath: getFramePath(),
         frameUrl: window.location.href,
         timestamp: Date.now()
       },
@@ -463,19 +480,19 @@
   }
 
   function emitStep(step) {
-    safeSendMessage({
+    return safeSendMessage({
       type: 'RECORD_STEP',
+      recordingId: state.recordingId,
       step
     });
   }
 
   function flushPendingInput() {
-    if (!pendingInput) return;
+    if (!pendingInput) return Promise.resolve({ ok: true });
     clearTimeout(pendingInput.timer);
     const data = pendingInput;
     pendingInput = null;
 
-    if (state.status !== 'recording') return;
     const value = data.el && document.contains(data.el) ? getTextInputValue(data.el) : data.value;
     const step = {
       type: 'fill',
@@ -486,15 +503,24 @@
       element: data.elementInfo,
       value,
       isTopFrame: IS_TOP_FRAME,
+      framePath: getFramePath(),
       frameUrl: data.url,
       timestamp: Date.now()
     };
-    emitStep(step);
+    return emitStep(step);
+  }
+
+  function resolvePickTarget(target) {
+    if (state.pickTarget === 'list_item') return Selector.resolveListItem(target);
+    if (state.pickTarget === 'next_button' || /^(path|svg|use|g)$/i.test(target?.tagName)) {
+      return Selector.resolveInteractiveTarget(target);
+    }
+    return target;
   }
 
   function handlePickHover(event) {
     if (!state.pickMode || isOwnUiEvent(event)) return;
-    const target = event.target;
+    const target = resolvePickTarget(event.target);
     if (!target || target.nodeType !== 1 || target === lastHoveredPickEl) return;
     lastHoveredPickEl = target;
 
@@ -556,18 +582,27 @@
     return Selector.cleanText((el.getAttribute && el.getAttribute(attr)) || '', 160);
   }
 
+  function makeUniqueExtractFieldName(baseName) {
+    const base = String(baseName || '').trim() || 'field';
+    const usedNames = new Set(
+      Array.isArray(state.extractFieldNames)
+        ? state.extractFieldNames.map((name) => String(name || '').trim()).filter(Boolean)
+        : []
+    );
+    if (!usedNames.has(base)) return base;
+    let suffix = 2;
+    while (usedNames.has(`${base}_${suffix}`)) suffix += 1;
+    return `${base}_${suffix}`;
+  }
+
   function handlePickClick(event) {
     if (!state.pickMode || isOwnUiEvent(event)) return false;
     event.preventDefault();
     event.stopPropagation();
     event.stopImmediatePropagation();
 
-    let target = event.target;
+    const target = resolvePickTarget(event.target);
     if (!target || target.nodeType !== 1) return true;
-    const tag = (target.tagName || '').toUpperCase();
-    if (['PATH', 'SVG', 'USE', 'G'].includes(tag) && target.parentElement) {
-      target = Selector.resolveInteractiveTarget(target);
-    }
 
     if (state.pickTarget === 'next_button') {
       const interactive = Selector.resolveInteractiveTarget(target);
@@ -575,7 +610,7 @@
       safeSendMessage({
         type: 'PICK_TARGET_SELECTED',
         pickTarget: 'next_button',
-        selector: selData.primary,
+        selector: { ...selData.primary, framePath: getFramePath(), frameUrl: IS_TOP_FRAME ? undefined : location.href },
         candidates: selData.candidates,
         element: Selector.extractElementInfo(interactive, window)
       });
@@ -588,7 +623,7 @@
       safeSendMessage({
         type: 'PICK_TARGET_SELECTED',
         pickTarget: 'list_item',
-        selector: listRes.selector,
+        selector: { ...listRes.selector, framePath: getFramePath(), frameUrl: IS_TOP_FRAME ? undefined : location.href },
         matchCount: listRes.matchCount,
         element: Selector.extractElementInfo(target, window)
       });
@@ -598,7 +633,9 @@
 
     const attr = detectDefaultExtractAttr(target);
     const info = Selector.extractElementInfo(target, window);
-    const fieldName = Selector.suggestExtractFieldName(info, state.extractCount || 0);
+    const fieldName = makeUniqueExtractFieldName(
+      Selector.suggestExtractFieldName(info, state.extractCount || 0)
+    );
     const sampleValue = getExtractSampleValue(target, attr);
 
     const step = buildBaseStep('extract', target, {
@@ -607,6 +644,9 @@
       extractMultiple: false,
       sampleValue
     });
+    if (!Array.isArray(state.extractFieldNames)) state.extractFieldNames = [];
+    state.extractFieldNames.push(fieldName);
+    state.extractCount = (state.extractCount || 0) + 1;
     emitStep(step);
     showToast(`已标记采集字段: ${fieldName} (${attr})`);
     return true;
@@ -626,13 +666,13 @@
   document.addEventListener(
     'click',
     (event) => {
-      if (isOwnUiEvent(event)) return;
+      if (!event.isTrusted || isOwnUiEvent(event)) return;
       if (state.pickMode) {
         handlePickClick(event);
         return;
       }
       if (state.status !== 'recording') return;
-      if (!event.isTrusted || event.button !== 0) return;
+      if (event.button !== 0) return;
 
       const rawTarget = event.target;
       if (!rawTarget || rawTarget.nodeType !== 1) return;
@@ -642,6 +682,7 @@
       if (pendingInput && pendingInput.el !== target) {
         flushPendingInput();
       }
+      if (isFileInputElement(rawTarget) || isFileInputElement(target)) return;
 
       emitStep(buildBaseStep('click', target));
     },
@@ -656,6 +697,7 @@
       const rawTarget = event.target;
       if (!rawTarget || rawTarget.nodeType !== 1) return;
       const target = Selector.resolveInteractiveTarget(rawTarget);
+      if (isFileInputElement(rawTarget) || isFileInputElement(target)) return;
       emitStep(buildBaseStep('dblclick', target));
     },
     true
@@ -663,7 +705,8 @@
 
   document.addEventListener(
     'compositionstart',
-    () => {
+    (event) => {
+      if (!event.isTrusted) return;
       isComposing = true;
     },
     true
@@ -672,6 +715,7 @@
   document.addEventListener(
     'compositionend',
     (event) => {
+      if (!event.isTrusted) return;
       isComposing = false;
       if (state.status !== 'recording' || isOwnUiEvent(event)) return;
       const target = event.target;
@@ -760,7 +804,7 @@
           );
           return;
         }
-        if (type === 'file') {
+        if (isFileInputElement(target)) {
           flushPendingInput();
           const files = target.files ? Array.from(target.files).map((f) => f.name) : [];
           emitStep(buildBaseStep('upload', target, { files }));
@@ -768,10 +812,8 @@
         }
       }
 
-      if (isTextInputElement(target)) {
-        if (!pendingInput || pendingInput.el !== target) {
-          scheduleInputCapture(target);
-        }
+      // A delayed change on blur can belong to an earlier recording.
+      if (pendingInput?.el === target) {
         flushPendingInput();
       }
     },
@@ -791,15 +833,19 @@
   document.addEventListener(
     'keydown',
     (event) => {
-      if (isOwnUiEvent(event)) return;
+      if (!event.isTrusted || isOwnUiEvent(event)) return;
       if (event.key === 'Escape' && state.pickMode) {
         event.preventDefault();
         event.stopPropagation();
+        state.pickMode = false;
+        state.pickTarget = 'extract';
+        hidePickOverlay();
+        updateHud();
         safeSendMessage({ type: 'SET_PICK_MODE', enabled: false });
         return;
       }
       if (state.pickMode || state.status !== 'recording') return;
-      if (!event.isTrusted || event.isComposing || isComposing) return;
+      if (event.isComposing || isComposing) return;
       if (!CONTROL_KEYS.has(event.key)) return;
 
       flushPendingInput();
@@ -849,6 +895,12 @@
 
       switch (message.type) {
         case 'STATE_UPDATE':
+          if (message.state?.recordingId !== state.recordingId || message.state?.status !== 'recording') {
+            clearTimeout(scrollTimer);
+            clearTimeout(pendingInput?.timer);
+            pendingInput = null;
+            isComposing = false;
+          }
           state = Object.assign({}, state, message.state || {});
           if (!state.pickMode) {
             hidePickOverlay();
@@ -867,9 +919,11 @@
           sendResponse({ ok: true });
           break;
         case 'FLUSH_PENDING':
-          flushPendingInput();
-          sendResponse({ ok: true });
-          break;
+          flushPendingInput().then(
+            (result) => sendResponse(result || { ok: false, error: '输入步骤保存失败' }),
+            (error) => sendResponse({ ok: false, error: String(error) })
+          );
+          return true;
         default:
           break;
       }
@@ -878,6 +932,7 @@
 
   // Initial sync with background service worker
   safeSendMessage({ type: 'GET_STATE' }).then((res) => {
+    if (bridgeRevision > 0) return;
     if (res && res.state) {
       state = Object.assign({}, state, res.state);
       syncNetworkBridge();

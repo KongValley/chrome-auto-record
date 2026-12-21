@@ -1,10 +1,11 @@
 (function (root, factory) {
-  const api = factory();
+  const network = typeof module === 'object' && module.exports ? require('./network-utils.js') : root.AutoRecordNetworkUtils;
+  const api = factory(network);
   if (typeof module === 'object' && module.exports) {
     module.exports = api;
   }
   root.AutoRecordStepUtils = api;
-})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (network) {
   'use strict';
 
   const DEFAULT_SETTINGS = {
@@ -43,7 +44,14 @@
   function sameTarget(stepA, stepB) {
     if (!stepA || !stepB) return false;
     if (stepA.frameUrl !== stepB.frameUrl) return false;
+    if ((stepA.isTopFrame === false) !== (stepB.isTopFrame === false)) return false;
+    if (JSON.stringify(stepA.framePath || []) !== JSON.stringify(stepB.framePath || [])) return false;
     return sameSelector(stepA.selector, stepB.selector);
+  }
+
+  function looksLikePasswordSelector(selector) {
+    if (!selector || selector.type !== 'css' || !selector.value) return false;
+    return /\[\s*type\s*=\s*["']?password["']?\s*(?:i\s*)?\]/i.test(selector.value);
   }
 
   function sanitizeStep(rawStep, settings) {
@@ -66,17 +74,43 @@
       rawStep || {}
     );
 
-    if (step.element && step.element.isPassword) {
-      step.isSensitive = true;
-      if (opts.maskPasswords && step.type === 'fill') {
-        step.masked = true;
-        step.value = '{{PASSWORD}}';
+    const info = { ...step.element };
+    if (!Array.isArray(step.selectors)) step.selectors = [];
+    const sensitive = step.isSensitive || step.masked || info.isPassword ||
+      /^password$/i.test(info.inputType) || /^password$/i.test(info.type) ||
+      looksLikePasswordSelector(step.selector) || step.selectors.some(looksLikePasswordSelector);
+    if (sensitive) step.isSensitive = true;
+
+    if (opts.maskPasswords) {
+      step.url = network.sanitizeUrl(step.url);
+      step.frameUrl = network.sanitizeUrl(step.frameUrl);
+      step.pageTitle = network.sanitizeUrl(step.pageTitle);
+      for (const key of ['href', 'src', 'frameUrl']) {
+        if (info[key]) info[key] = network.sanitizeUrl(info[key]);
+      }
+      if (step.urlPattern) step.urlPattern = network.sanitizeUrl(step.urlPattern);
+      if (step.extractAttr === 'href' || step.extractAttr === 'src') {
+        step.sampleValue = network.sanitizeUrl(step.sampleValue);
+      }
+      if (sensitive) {
+        delete info.value;
+        delete info.text;
+        if (step.sampleValue) step.sampleValue = '{{PASSWORD}}';
+        if (step.type === 'fill') {
+          step.masked = true;
+          step.value = '{{PASSWORD}}';
+        }
+      }
+      step.element = info;
+      // A recorded link selector may contain a token even if its URL field is masked.
+      const safeSelector = (selector) => !selector || network.sanitizeUrl(selector.value) === selector.value;
+      step.selectors = step.selectors.filter(safeSelector);
+      if (!safeSelector(step.selector)) step.selector = step.selectors?.[0] || null;
+      if (sensitive || ['goto', 'new_tab', 'api_capture'].includes(step.type) || !safeSelector(rawStep?.selector)) {
+        step.label = '';
       }
     }
-
-    if (!step.label) {
-      step.label = buildStepSummary(step);
-    }
+    if (!step.label) step.label = buildStepSummary(step);
 
     return step;
   }
@@ -153,14 +187,15 @@
 
     if (step.type === 'fill' && last) {
       if (last.type === 'fill' && sameTarget(last, step)) {
+        const sensitive = Boolean(last.isSensitive || step.isSensitive || last.masked || step.masked);
         const merged = Object.assign({}, last, {
-          value: step.value,
-          masked: step.masked,
-          isSensitive: step.isSensitive,
+          value: sensitive && opts.maskPasswords ? '{{PASSWORD}}' : step.value,
+          masked: Boolean((sensitive && opts.maskPasswords) || step.masked),
+          isSensitive: sensitive,
           timestamp: step.timestamp
         });
         merged.label = buildStepSummary(merged);
-        next[next.length - 1] = merged;
+        next[next.length - 1] = sanitizeStep(merged, opts);
         return next;
       }
       if (opts.mergeClickBeforeFill && last.type === 'click' && sameTarget(last, step)) {

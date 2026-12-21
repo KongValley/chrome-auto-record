@@ -1,9 +1,14 @@
-importScripts('../shared/step-utils.js', '../shared/network-utils.js');
+importScripts('../shared/network-utils.js', '../shared/step-utils.js');
 
 const StepUtils = globalThis.AutoRecordStepUtils;
 const NetworkUtils = globalThis.AutoRecordNetworkUtils;
 const STORAGE_KEY = 'autoRecordState';
+const TARGET_STORAGE_KEY = 'autoRecordTarget';
 const MAX_NETWORK_REQUESTS = 180;
+const CONTENT_ACTIONS = new Set([
+  'RECORD_STEP', 'RECORD_NETWORK', 'PICK_TARGET_SELECTED', 'TOGGLE_PICK_MODE',
+  'SET_PICK_MODE', 'PAUSE_RECORDING', 'RESUME_RECORDING', 'STOP_RECORDING'
+]);
 
 let state = {
   status: 'idle', // 'idle' | 'recording' | 'paused'
@@ -11,6 +16,7 @@ let state = {
   pickTarget: 'extract', // 'extract' | 'next_button' | 'list_item'
   activeTabId: null,
   pendingNewTabId: null,
+  recordingId: null,
   activeTabUrl: '',
   activeTabTitle: '',
   startUrl: '',
@@ -24,8 +30,89 @@ let loadPromise = null;
 let saveQueue = Promise.resolve();
 let networkFlushTimer = null;
 
+function formatErrorMessage(err) {
+  if (!err) return '未知错误';
+  if (typeof err === 'string') return err;
+  if (typeof err.message === 'string' && err.message) return err.message;
+  return String(err);
+}
+
+function reportBackgroundError(scope, err) {
+  try {
+    console.error(`[Crawler Auto Record] ${scope}:`, err);
+  } catch (_err) {
+    // ignore console failures
+  }
+}
+
+function guardAsyncListener(scope, handler) {
+  return (...args) => {
+    let result;
+    try {
+      result = handler(...args);
+    } catch (err) {
+      reportBackgroundError(scope, err);
+      return;
+    }
+    if (result && typeof result.catch === 'function') {
+      result.catch((err) => reportBackgroundError(scope, err));
+    }
+  };
+}
+
 function isInjectableUrl(url) {
   return Boolean(url && (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('file://')));
+}
+
+function getTabUrl(tab) {
+  if (!tab) return '';
+  return tab.url || tab.pendingUrl || '';
+}
+
+function makeUniqueFieldName(rawName, usedNames) {
+  const base = String(rawName == null ? '' : rawName).trim() || 'field';
+  if (!usedNames.has(base)) return base;
+  let suffix = 2;
+  while (usedNames.has(`${base}_${suffix}`)) suffix += 1;
+  return `${base}_${suffix}`;
+}
+
+function isMaskingEnabled() {
+  return Boolean(state.settings && state.settings.maskPasswords !== false);
+}
+
+function sanitizeUrlIfMasking(rawUrl) {
+  if (rawUrl == null || rawUrl === '' || !isMaskingEnabled()) return rawUrl;
+  return NetworkUtils.sanitizeUrl(rawUrl, true);
+}
+
+function sanitizePagination(pagination) {
+  if (!isMaskingEnabled()) return pagination;
+  const safe = { ...pagination };
+  safe.urlTemplate = NetworkUtils.sanitizeUrl(safe.urlTemplate);
+  safe.listenApiPattern = NetworkUtils.sanitizeUrl(safe.listenApiPattern);
+  for (const key of ['itemSelector', 'nextButtonSelector']) {
+    const selector = safe[key];
+    if (!selector) continue;
+    safe[key] = { ...selector, frameUrl: NetworkUtils.sanitizeUrl(selector.frameUrl) };
+    if (NetworkUtils.sanitizeUrl(selector.value) !== selector.value) safe[key] = null;
+  }
+  return safe;
+}
+
+function sanitizeStoredSensitiveState() {
+  if (!isMaskingEnabled()) return false;
+  const sanitized = {
+    startUrl: NetworkUtils.sanitizeUrl(state.startUrl),
+    activeTabUrl: NetworkUtils.sanitizeUrl(state.activeTabUrl),
+    activeTabTitle: NetworkUtils.sanitizeUrl(state.activeTabTitle),
+    steps: state.steps.map((step) => StepUtils.sanitizeStep(step, state.settings)),
+    networkRequests: state.networkRequests.map((req) => NetworkUtils.normalizeCapturedRequest(req, state.settings)),
+    pagination: sanitizePagination(state.pagination)
+  };
+  const changed = Object.keys(sanitized).some((key) => JSON.stringify(sanitized[key]) !== JSON.stringify(state[key]));
+  Object.assign(state, sanitized);
+  return changed;
 }
 
 function getPublicState() {
@@ -64,40 +151,123 @@ function clearTabTarget() {
 
 function getContentStateForTab(tabId) {
   const isTargetTab = isRecordingTarget(tabId);
-  const extractCount = state.steps.filter((s) => s.type === 'extract').length;
+  const extractSteps = state.steps.filter((s) => s.type === 'extract');
+  const extractCount = extractSteps.length;
+  const extractFieldNames = extractSteps
+    .map((s) => (typeof s.fieldName === 'string' ? s.fieldName.trim() : ''))
+    .filter(Boolean);
   return {
     status: isTargetTab ? state.status : 'idle',
+    recordingId: isTargetTab ? state.recordingId : null,
     pickMode: isTargetTab ? state.pickMode : false,
     pickTarget: state.pickTarget,
     stepCount: state.steps.length,
     extractCount,
+    extractFieldNames,
     networkCount: state.networkRequests.length,
     settings: state.settings
   };
 }
 
+async function findTabById(tabId) {
+  if (tabId == null || !chrome.tabs) return null;
+  if (typeof chrome.tabs.get === 'function') {
+    try {
+      return await chrome.tabs.get(tabId);
+    } catch (_err) {
+      return null;
+    }
+  }
+  if (typeof chrome.tabs.query === 'function') {
+    try {
+      const tabs = await chrome.tabs.query({});
+      return (tabs || []).find((tab) => tab && tab.id === tabId) || null;
+    } catch (_err) {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function validateRestoredTarget() {
+  let changed = false;
+
+  if (state.activeTabId != null) {
+    const tab = await findTabById(state.activeTabId);
+    const resolvedUrl = (tab && getTabUrl(tab)) || state.activeTabUrl || '';
+    if (!tab || !isInjectableUrl(resolvedUrl)) {
+      clearTabTarget();
+      changed = true;
+    } else {
+      const nextActiveTabUrl = sanitizeUrlIfMasking(getTabUrl(tab) || state.activeTabUrl);
+      if (nextActiveTabUrl !== state.activeTabUrl) {
+        state.activeTabUrl = nextActiveTabUrl;
+        changed = true;
+      }
+      state.activeTabTitle = sanitizeUrlIfMasking(tab.title) || state.activeTabTitle;
+    }
+  } else if (state.status === 'recording' || state.pickMode) {
+    clearTabTarget();
+    changed = true;
+  }
+
+  if (state.pendingNewTabId != null) {
+    const pendingTab = await findTabById(state.pendingNewTabId);
+    if (!pendingTab) {
+      state.pendingNewTabId = null;
+      changed = true;
+    }
+  }
+
+  return changed;
+}
+
+async function persistState() {
+  const { activeTabId, pendingNewTabId, ...snapshot } = state;
+  const target = { activeTabId, pendingNewTabId, recordingId: snapshot.recordingId };
+  try {
+    await chrome.storage.local.set({ [STORAGE_KEY]: snapshot });
+  } catch (error) {
+    if (!/quota/i.test(error.message) || snapshot.networkRequests.length <= 50) throw error;
+    const requests = snapshot.networkRequests;
+    const discarded = requests.length - 50;
+    snapshot.networkRequests = requests.slice(discarded);
+    await chrome.storage.local.set({ [STORAGE_KEY]: snapshot });
+    if (state.networkRequests === requests) state.networkRequests = requests.slice(discarded);
+  }
+  await chrome.storage.session.set({ [TARGET_STORAGE_KEY]: target });
+}
+
+async function loadState() {
+  const [res, session] = await Promise.all([
+    chrome.storage.local.get(STORAGE_KEY),
+    chrome.storage.session.get(TARGET_STORAGE_KEY)
+  ]);
+  if (res && res[STORAGE_KEY]) {
+    const saved = res[STORAGE_KEY];
+    const target = session[TARGET_STORAGE_KEY];
+    const sessionTarget = target?.recordingId === saved.recordingId ? target : null;
+    state = Object.assign({}, state, saved, {
+      activeTabId: sessionTarget ? sessionTarget.activeTabId : null,
+      pendingNewTabId: sessionTarget ? sessionTarget.pendingNewTabId : null,
+      settings: Object.assign({}, StepUtils.DEFAULT_SETTINGS, saved.settings || {}),
+      pagination: Object.assign({}, StepUtils.DEFAULT_PAGINATION, saved.pagination || {}),
+      steps: Array.isArray(saved.steps) ? saved.steps : [],
+      networkRequests: Array.isArray(saved.networkRequests) ? saved.networkRequests : []
+    });
+    let changed = sanitizeStoredSensitiveState();
+    if (await validateRestoredTarget()) changed = true;
+    if (changed) await saveState();
+  }
+  updateBadge();
+}
+
 function ensureLoaded() {
   if (!loadPromise) {
-    loadPromise = chrome.storage.local
-      .get([STORAGE_KEY])
-      .then((res) => {
-        if (res && res[STORAGE_KEY]) {
-          const saved = res[STORAGE_KEY];
-          state = Object.assign({}, state, saved, {
-            settings: Object.assign({}, StepUtils.DEFAULT_SETTINGS, saved.settings || {}),
-            pagination: Object.assign({}, StepUtils.DEFAULT_PAGINATION, saved.pagination || {}),
-            steps: Array.isArray(saved.steps) ? saved.steps : [],
-            networkRequests: Array.isArray(saved.networkRequests) ? saved.networkRequests : []
-          });
-          if (state.activeTabId == null && (state.status === 'recording' || state.pickMode)) {
-            clearTabTarget();
-          }
-        }
-        updateBadge();
-      })
-      .catch(() => {
-        loadPromise = null;
-      });
+    loadPromise = loadState().catch((err) => {
+      loadPromise = null;
+      throw err;
+    });
   }
   return loadPromise;
 }
@@ -107,29 +277,19 @@ function saveState() {
     clearTimeout(networkFlushTimer);
     networkFlushTimer = null;
   }
-  saveQueue = saveQueue.then(async () => {
-    try {
-      await chrome.storage.local.set({ [STORAGE_KEY]: state });
-    } catch (_err) {
-      // If quota exceeded, trim older network response previews and retry
-      if (state.networkRequests.length > 50) {
-        state.networkRequests = state.networkRequests.slice(-50);
-        try {
-          await chrome.storage.local.set({ [STORAGE_KEY]: state });
-        } catch (_e2) {
-          // ignore
-        }
-      }
-    }
-  });
-  return saveQueue;
+  const pendingSave = saveQueue.then(persistState);
+  saveQueue = pendingSave.catch(() => {});
+  return pendingSave;
 }
 
 function scheduleNetworkPersistAndBroadcast() {
   if (networkFlushTimer) return;
   networkFlushTimer = setTimeout(() => {
     networkFlushTimer = null;
-    saveState();
+    saveState().catch((err) => {
+      reportBackgroundError('scheduleNetworkPersistAndBroadcast', err);
+      chrome.runtime.sendMessage({ type: 'PANEL_SAVE_ERROR', error: formatErrorMessage(err) }).catch(() => {});
+    });
     chrome.runtime.sendMessage({ type: 'PANEL_STATE_UPDATE', state: getPublicState() }).catch(() => {});
     if (state.activeTabId) {
       chrome.tabs
@@ -156,23 +316,32 @@ function updateBadge() {
 }
 
 async function ensureContentScriptsInjected(tabId) {
-  if (!tabId) return;
+  if (tabId == null) {
+    return { ok: false, tab: null, error: '目标标签页不存在' };
+  }
+  const tab = await findTabById(tabId);
+  if (!tab) {
+    return { ok: false, tab: null, error: '目标标签页不存在' };
+  }
+  if (!isInjectableUrl(getTabUrl(tab))) {
+    return { ok: false, tab, error: '当前页面不支持录制' };
+  }
+  if (!chrome.scripting || typeof chrome.scripting.executeScript !== 'function') {
+    return { ok: false, tab, error: '无法在当前页面注入录制脚本' };
+  }
   try {
-    const tab = await chrome.tabs.get(tabId);
-    if (!tab || !isInjectableUrl(tab.url)) return;
-    await chrome.scripting
-      .executeScript({
-        target: { tabId, allFrames: true },
-        world: 'MAIN',
-        files: ['src/content/network-hook.js']
-      })
-      .catch(() => {});
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      world: 'MAIN',
+      files: ['src/content/network-hook.js']
+    });
     await chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
       files: ['src/shared/selector.js', 'src/content/recorder.js']
     });
+    return { ok: true, tab };
   } catch (_err) {
-    // Restricted pages or inaccessible frames
+    return { ok: false, tab, error: '当前页面不支持录制，无法注入脚本' };
   }
 }
 
@@ -203,13 +372,53 @@ async function getCurrentActiveTab() {
 }
 
 async function flushTabPendingInput(tabId) {
-  if (!tabId) return;
+  if (tabId == null) return { ok: true };
+  let frames;
   try {
-    await chrome.tabs.sendMessage(tabId, { type: 'FLUSH_PENDING' });
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    frames = await chrome.webNavigation.getAllFrames({ tabId });
   } catch (_err) {
-    // ignore
+    // The tab may have disappeared since the last input.
+    return { ok: true };
   }
+  let firstError = '';
+  await Promise.all((frames || []).map(async ({ frameId }) => {
+    const result = await chrome.tabs.sendMessage(tabId, { type: 'FLUSH_PENDING' }, { frameId })
+      .catch(() => null);
+    // Chrome also lists frames where content scripts are unavailable.
+    if (result?.ok === false && !firstError) {
+      firstError = result.error || '未能保存最后的输入步骤';
+      reportBackgroundError('flushTabPendingInput', firstError);
+    }
+  }));
+  return firstError ? { ok: false, error: firstError } : { ok: true };
+}
+
+async function switchToNewTab(tab, resolvedUrl) {
+  if (state.status !== 'recording' || !tab || tab.id == null) return false;
+  const url = resolvedUrl || getTabUrl(tab);
+  if (!isInjectableUrl(url)) return false;
+  const safeUrl = sanitizeUrlIfMasking(url);
+
+  const alreadyActive = state.activeTabId === tab.id && state.pendingNewTabId == null;
+  state.pendingNewTabId = null;
+  state.activeTabId = tab.id;
+  state.activeTabUrl = safeUrl;
+  state.activeTabTitle = sanitizeUrlIfMasking(tab.title) || '';
+  if (!alreadyActive) {
+    state.steps = StepUtils.appendStep(
+      state.steps,
+      {
+        type: 'new_tab',
+        url: safeUrl,
+        pageTitle: state.activeTabTitle,
+        timestamp: Date.now()
+      },
+      state.settings
+    );
+  }
+  await saveState();
+  await broadcastState();
+  return true;
 }
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -222,38 +431,44 @@ chrome.runtime.onStartup.addListener(() => {
   if (chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
     chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
   }
-  ensureLoaded();
+  ensureLoaded().catch((err) => reportBackgroundError('runtime.onStartup', err));
 });
 
-chrome.tabs.onCreated.addListener(async (tab) => {
+chrome.tabs.onCreated.addListener(guardAsyncListener('tabs.onCreated', async (tab) => {
   await ensureLoaded();
-  if (state.status !== 'recording') return;
-  if (tab.openerTabId && tab.openerTabId === state.activeTabId) {
-    const url = tab.pendingUrl || tab.url || '';
-    if (isInjectableUrl(url)) {
-      state.activeTabId = tab.id;
+  if (state.status !== 'recording' || !tab || tab.id == null) return;
+  if (tab.openerTabId == null || tab.openerTabId !== state.activeTabId) return;
+
+  state.pendingNewTabId = tab.id;
+  const url = tab.pendingUrl || tab.url || '';
+  if (tab.active !== false && isInjectableUrl(url)) {
+    await switchToNewTab(tab, url);
+    return;
+  }
+  await saveState();
+}));
+
+chrome.tabs.onActivated.addListener(guardAsyncListener('tabs.onActivated', async (activeInfo) => {
+  await ensureLoaded();
+  if (state.status !== 'recording' || !activeInfo) return;
+  if (state.pendingNewTabId == null || activeInfo.tabId !== state.pendingNewTabId) return;
+
+  const tab = await findTabById(activeInfo.tabId);
+  if (!tab) {
+    if (state.pendingNewTabId === activeInfo.tabId) {
       state.pendingNewTabId = null;
-      state.activeTabUrl = url;
-      state.steps = StepUtils.appendStep(
-        state.steps,
-        {
-          type: 'new_tab',
-          url,
-          pageTitle: tab.title || '',
-          timestamp: Date.now()
-        },
-        state.settings
-      );
-      await saveState();
-      await broadcastState();
-    } else {
-      state.pendingNewTabId = tab.id;
       await saveState();
     }
+    return;
   }
-});
+  if (state.pendingNewTabId !== activeInfo.tabId) return;
+  const url = tab.pendingUrl || tab.url || '';
+  if (tab.active !== false && isInjectableUrl(url)) {
+    await switchToNewTab(tab, url);
+  }
+}));
 
-chrome.tabs.onRemoved.addListener(async (tabId) => {
+chrome.tabs.onRemoved.addListener(guardAsyncListener('tabs.onRemoved', async (tabId) => {
   await ensureLoaded();
   if (isRecordingTarget(tabId)) {
     clearTabTarget();
@@ -263,9 +478,9 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
     state.pendingNewTabId = null;
     await saveState();
   }
-});
+}));
 
-chrome.webNavigation.onCommitted.addListener(async (details) => {
+chrome.webNavigation.onCommitted.addListener(guardAsyncListener('webNavigation.onCommitted', async (details) => {
   await ensureLoaded();
   if (state.status !== 'recording') return;
   if (details.frameId !== 0) return;
@@ -273,14 +488,15 @@ chrome.webNavigation.onCommitted.addListener(async (details) => {
   if (!isInjectableUrl(details.url)) return;
 
   const explicitTransitions = new Set(['typed', 'auto_bookmark', 'generated', 'keyword', 'keyword_generated']);
-  state.activeTabUrl = details.url;
+  const safeUrl = sanitizeUrlIfMasking(details.url);
+  state.activeTabUrl = safeUrl;
 
   if (explicitTransitions.has(details.transitionType)) {
     state.steps = StepUtils.appendStep(
       state.steps,
       {
         type: 'goto',
-        url: details.url,
+        url: safeUrl,
         timestamp: Date.now()
       },
       state.settings
@@ -288,42 +504,33 @@ chrome.webNavigation.onCommitted.addListener(async (details) => {
     await saveState();
     await broadcastState();
   }
-});
+}));
 
-chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+chrome.tabs.onUpdated.addListener(guardAsyncListener('tabs.onUpdated', async (tabId, changeInfo, tab) => {
   await ensureLoaded();
   if (state.status === 'recording' && state.pendingNewTabId && tabId === state.pendingNewTabId) {
-    const resolvedUrl = changeInfo.url || (tab && tab.url) || '';
-    if (isInjectableUrl(resolvedUrl)) {
-      state.pendingNewTabId = null;
-      state.activeTabId = tabId;
-      state.activeTabUrl = resolvedUrl;
-      state.activeTabTitle = (tab && tab.title) || '';
-      state.steps = StepUtils.appendStep(
-        state.steps,
-        {
-          type: 'new_tab',
-          url: resolvedUrl,
-          pageTitle: state.activeTabTitle,
-          timestamp: Date.now()
-        },
-        state.settings
-      );
-      await ensureContentScriptsInjected(tabId);
-      await saveState();
-      await broadcastState();
+    const pendingTab = tab || { id: tabId };
+    const resolvedUrl = changeInfo.url || getTabUrl(pendingTab);
+    if (pendingTab.active !== false && isInjectableUrl(resolvedUrl)) {
+      await switchToNewTab(Object.assign({}, pendingTab, { id: tabId }), resolvedUrl);
       return;
     }
   }
 
   if (state.status === 'recording' && tabId === state.activeTabId) {
+    if (changeInfo.url && !isInjectableUrl(changeInfo.url)) {
+      clearTabTarget();
+      await saveState();
+      await broadcastState();
+      return;
+    }
     if (changeInfo.url && isInjectableUrl(changeInfo.url)) {
-      state.activeTabUrl = changeInfo.url;
+      state.activeTabUrl = sanitizeUrlIfMasking(changeInfo.url);
     }
     if (changeInfo.title) {
-      state.activeTabTitle = changeInfo.title;
+      state.activeTabTitle = sanitizeUrlIfMasking(changeInfo.title);
     }
-    if (changeInfo.status === 'complete' && isInjectableUrl(tab.url)) {
+    if (changeInfo.status === 'complete' && isInjectableUrl(getTabUrl(tab))) {
       chrome.tabs
         .sendMessage(tabId, { type: 'STATE_UPDATE', state: getContentStateForTab(tabId) })
         .catch(() => {});
@@ -331,7 +538,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       chrome.runtime.sendMessage({ type: 'PANEL_STATE_UPDATE', state: getPublicState() }).catch(() => {});
     }
   }
-});
+}));
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) return false;
@@ -339,18 +546,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
     await ensureLoaded();
 
+    const fromPanel = sender.url === chrome.runtime.getURL('src/sidepanel/sidepanel.html');
+    if (!fromPanel && message.type === 'GET_STATE') {
+      sendResponse({ ok: true, state: getContentStateForTab(sender.tab?.id) });
+      return;
+    }
+    if (!fromPanel && (!CONTENT_ACTIONS.has(message.type) || !isRecordingTarget(sender.tab?.id))) {
+      sendResponse({ ok: false, ignored: true });
+      return;
+    }
+
     switch (message.type) {
       case 'GET_STATE': {
-        const fromPanel = sender.url && sender.url === chrome.runtime.getURL('src/sidepanel/sidepanel.html');
-        if (sender.tab?.id != null && !fromPanel) {
-          sendResponse({ ok: true, state: getContentStateForTab(sender.tab.id) });
-          break;
-        }
         if (!state.activeTabUrl) {
           const tab = await getCurrentActiveTab();
           if (tab) {
-            state.activeTabUrl = tab.url || '';
-            state.activeTabTitle = tab.title || '';
+            state.activeTabUrl = sanitizeUrlIfMasking(tab.url || '');
+            state.activeTabTitle = sanitizeUrlIfMasking(tab.title) || '';
           }
         }
         sendResponse({ ok: true, state: getPublicState() });
@@ -363,37 +575,44 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ ok: false, error: '没有可录制的标签页' });
           break;
         }
-        if (message.clearExisting) {
-          state.steps = [];
-          state.networkRequests = [];
+        const injection = await ensureContentScriptsInjected(tab.id);
+        if (!injection.ok) {
+          sendResponse({ ok: false, error: injection.error });
+          break;
         }
+
+        const readyTab = injection.tab || tab;
+        const tabUrl = getTabUrl(readyTab);
+        const safeTabUrl = sanitizeUrlIfMasking(tabUrl);
+        state.steps = [];
+        state.networkRequests = [];
+        state.startUrl = isInjectableUrl(tabUrl) ? safeTabUrl : '';
+        state.pagination = Object.assign({}, StepUtils.DEFAULT_PAGINATION, {
+          urlTemplate: isInjectableUrl(tabUrl)
+            ? sanitizeUrlIfMasking(NetworkUtils.suggestUrlPageTemplate(tabUrl))
+            : ''
+        });
+        state.recordingId = crypto.randomUUID();
         state.status = 'recording';
         state.pendingNewTabId = null;
         state.pickMode = false;
         state.pickTarget = 'extract';
 
         state.activeTabId = tab.id;
-        state.activeTabUrl = tab.url || '';
-        state.activeTabTitle = tab.title || '';
-        if (!state.startUrl || state.steps.length === 0) {
-          state.startUrl = tab.url || '';
-        }
-        if (isInjectableUrl(tab.url) && (!state.pagination.urlTemplate || state.steps.length === 0)) {
-          state.pagination.urlTemplate = NetworkUtils.suggestUrlPageTemplate(tab.url);
-        }
-        if (isInjectableUrl(tab.url) && state.steps.length === 0) {
+        state.activeTabUrl = safeTabUrl;
+        state.activeTabTitle = sanitizeUrlIfMasking(readyTab.title) || '';
+        if (isInjectableUrl(tabUrl)) {
           state.steps = StepUtils.appendStep(
             state.steps,
             {
               type: 'goto',
-              url: tab.url,
-              pageTitle: tab.title || '',
+              url: safeTabUrl,
+              pageTitle: readyTab.title || '',
               timestamp: Date.now()
             },
             state.settings
           );
         }
-        await ensureContentScriptsInjected(tab.id);
 
         await saveState();
         await broadcastState();
@@ -402,14 +621,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       case 'PAUSE_RECORDING': {
-        if (state.activeTabId) {
-          await flushTabPendingInput(state.activeTabId);
+        let flushWarning = '';
+        if (state.activeTabId != null) {
+          const flushRes = await flushTabPendingInput(state.activeTabId);
+          if (!flushRes.ok) flushWarning = flushRes.error;
         }
         state.status = 'paused';
         state.pendingNewTabId = null;
         await saveState();
         await broadcastState();
-        sendResponse({ ok: true, state: getPublicState() });
+        sendResponse({ ok: true, state: getPublicState(), warning: flushWarning || undefined });
         break;
       }
 
@@ -419,12 +640,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ ok: false, error: '没有可录制的标签页' });
           break;
         }
+        const injection = await ensureContentScriptsInjected(tab.id);
+        if (!injection.ok) {
+          sendResponse({ ok: false, error: injection.error });
+          break;
+        }
+        const readyTab = injection.tab || tab;
         state.pendingNewTabId = null;
         state.activeTabId = tab.id;
-        state.activeTabUrl = tab.url || '';
-        state.activeTabTitle = tab.title || '';
+        state.activeTabUrl = sanitizeUrlIfMasking(getTabUrl(readyTab));
+        state.activeTabTitle = sanitizeUrlIfMasking(readyTab.title) || '';
+        state.recordingId = crypto.randomUUID();
         state.status = 'recording';
-        await ensureContentScriptsInjected(tab.id);
         await saveState();
         await broadcastState();
         sendResponse({ ok: true, state: getPublicState() });
@@ -432,8 +659,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       case 'STOP_RECORDING': {
-        if (state.activeTabId) {
-          await flushTabPendingInput(state.activeTabId);
+        let flushWarning = '';
+        if (state.activeTabId != null) {
+          const flushRes = await flushTabPendingInput(state.activeTabId);
+          if (!flushRes.ok) flushWarning = flushRes.error;
         }
         state.status = 'idle';
         state.pendingNewTabId = null;
@@ -441,7 +670,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         state.pickTarget = 'extract';
         await saveState();
         await broadcastState();
-        sendResponse({ ok: true, state: getPublicState() });
+        sendResponse({ ok: true, state: getPublicState(), warning: flushWarning || undefined });
         break;
       }
 
@@ -452,18 +681,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           message.type === 'SET_PICK_MODE'
             ? Boolean(message.enabled)
             : !(state.pickMode && state.pickTarget === target);
-        state.pickMode = nextPick;
-        state.pickTarget = nextPick ? target : 'extract';
         if (nextPick) {
           const tab = await getCurrentActiveTab();
-          if (tab) {
-            if (!isRecordingTarget(tab.id)) state.pendingNewTabId = null;
-            state.activeTabId = tab.id;
-            state.activeTabUrl = tab.url || '';
-            state.activeTabTitle = tab.title || '';
-            await ensureContentScriptsInjected(tab.id);
+          if (!tab) {
+            sendResponse({ ok: false, error: '没有可录制的标签页' });
+            break;
           }
+          const injection = await ensureContentScriptsInjected(tab.id);
+          if (!injection.ok) {
+            sendResponse({ ok: false, error: injection.error });
+            break;
+          }
+          const readyTab = injection.tab || tab;
+          if (!isRecordingTarget(readyTab.id)) {
+            if (state.activeTabId != null) await flushTabPendingInput(state.activeTabId);
+            state.pendingNewTabId = null;
+          }
+          state.activeTabId = readyTab.id;
+          state.activeTabUrl = sanitizeUrlIfMasking(getTabUrl(readyTab));
+          state.activeTabTitle = sanitizeUrlIfMasking(readyTab.title) || '';
         }
+        state.pickMode = nextPick;
+        state.pickTarget = nextPick ? target : 'extract';
         await saveState();
         await broadcastState();
         sendResponse({ ok: true, state: getPublicState() });
@@ -477,7 +716,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
         if (target === 'next_button' && message.selector) {
-          state.pagination = Object.assign({}, state.pagination, {
+          state.pagination = sanitizePagination({
+            ...state.pagination,
             enabled: true,
             mode: 'next_button',
             nextButtonSelector: message.selector
@@ -487,7 +727,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           await saveState();
           await broadcastState();
         } else if (target === 'list_item' && message.selector) {
-          state.pagination = Object.assign({}, state.pagination, {
+          state.pagination = sanitizePagination({
+            ...state.pagination,
             enabled: true,
             itemSelector: message.selector
           });
@@ -502,7 +743,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       case 'RECORD_STEP': {
         const rawStep = message.step;
-        if (!rawStep) {
+        if (!rawStep || message.recordingId !== state.recordingId) {
           sendResponse({ ok: false });
           break;
         }
@@ -512,10 +753,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
 
-        state.activeTabUrl = sender.tab.url || state.activeTabUrl;
-        state.activeTabTitle = sender.tab.title || state.activeTabTitle;
+        state.activeTabUrl = sanitizeUrlIfMasking(sender.tab.url || state.activeTabUrl);
+        state.activeTabTitle = sanitizeUrlIfMasking(sender.tab.title) || state.activeTabTitle;
 
-        state.steps = StepUtils.appendStep(state.steps, rawStep, state.settings);
+        let stepToRecord = rawStep;
+        if (rawStep.type === 'extract') {
+          const usedNames = new Set(
+            state.steps
+              .filter((s) => s.type === 'extract' && s.fieldName)
+              .map((s) => String(s.fieldName).trim())
+              .filter(Boolean)
+          );
+          const baseName = rawStep.fieldName || `field_${usedNames.size + 1}`;
+          stepToRecord = Object.assign({}, rawStep, {
+            fieldName: makeUniqueFieldName(baseName, usedNames)
+          });
+        }
+
+        state.steps = StepUtils.appendStep(state.steps, stepToRecord, state.settings);
         await saveState();
         await broadcastState();
         sendResponse({ ok: true, stepCount: state.steps.length });
@@ -524,7 +779,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       case 'RECORD_NETWORK': {
         const rawReq = message.request;
-        if (!rawReq || state.status !== 'recording' || state.settings.captureNetwork === false) {
+        if (!rawReq || message.recordingId !== state.recordingId || state.status !== 'recording' || state.settings.captureNetwork === false) {
           sendResponse({ ok: false, ignored: true });
           break;
         }
@@ -569,15 +824,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       case 'UPDATE_PAGINATION': {
         const previousPattern = state.pagination.listenApiPattern;
-        state.pagination = Object.assign({}, StepUtils.DEFAULT_PAGINATION, state.pagination, message.pagination || {});
-        if (state.pagination.listenApiPattern !== previousPattern && !message.pagination?.boundRequestId) {
-          state.pagination.boundRequestId = null;
-        }
-        if (state.pagination.mode === 'url_param' && !state.pagination.urlTemplate) {
+        const nextPagination = Object.assign({}, StepUtils.DEFAULT_PAGINATION, state.pagination, message.pagination || {});
+        if (nextPagination.mode === 'url_param' && !nextPagination.urlTemplate) {
           const base = state.activeTabUrl || state.startUrl || (state.steps[0] && state.steps[0].url) || '';
           if (base) {
-            state.pagination.urlTemplate = NetworkUtils.suggestUrlPageTemplate(base);
+            nextPagination.urlTemplate = NetworkUtils.suggestUrlPageTemplate(base);
           }
+        }
+        state.pagination = sanitizePagination(nextPagination);
+        if (state.pagination.listenApiPattern !== previousPattern && !message.pagination?.boundRequestId) {
+          state.pagination.boundRequestId = null;
         }
         await saveState();
         await broadcastState();
@@ -603,12 +859,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           sendResponse({ ok: false, error: '找不到需要修改的步骤' });
           break;
         }
-        const updated = Object.assign({}, state.steps[idx], patch);
-        if (patch.value !== undefined && updated.masked) {
-          updated.masked = false;
-        }
-        updated.label = StepUtils.buildStepSummary(updated);
-        state.steps[idx] = updated;
+        const original = state.steps[idx];
+        const updated = { ...original, ...patch, id: original.id };
+        if (original.masked || original.isSensitive) updated.isSensitive = true;
+        if (patch.value !== undefined && !isMaskingEnabled()) updated.masked = false;
+        updated.label = '';
+        state.steps[idx] = StepUtils.sanitizeStep(updated, state.settings);
         await saveState();
         await broadcastState();
         sendResponse({ ok: true, state: getPublicState() });
@@ -650,7 +906,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       case 'UPDATE_SETTINGS': {
+        const wasMasking = state.settings.maskPasswords !== false;
         state.settings = Object.assign({}, state.settings, message.settings || {});
+        if (!wasMasking && state.settings.maskPasswords !== false) {
+          sanitizeStoredSensitiveState();
+        }
         await saveState();
         await broadcastState();
         sendResponse({ ok: true, state: getPublicState() });
@@ -684,7 +944,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       default:
         sendResponse({ ok: false, error: 'Unknown message type' });
     }
-  })();
+  })().catch((err) => {
+    reportBackgroundError(`runtime.onMessage:${message.type}`, err);
+    sendResponse({ ok: false, error: formatErrorMessage(err) });
+  });
 
   return true;
 });

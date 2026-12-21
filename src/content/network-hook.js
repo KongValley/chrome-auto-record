@@ -6,17 +6,89 @@
   }
   window.__CRAWLER_AUTO_RECORD_NET_HOOK__ = true;
 
-  const BRIDGE_SOURCE = '__CRAWLER_AUTO_RECORD_BRIDGE__';
+  const CONNECT_EVENT = '__crawler_auto_record_connect__';
   const MAX_BODY_LEN = 4000;
   const MAX_RESP_LEN = 2500;
-  const STARTUP_BUFFER_LIMIT = 25;
-  const QUICK_STATIC_RE = /\.(?:js|mjs|css|map|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|otf|mp4|webm|mp3|wav|pdf)(?:[?#]|$)/i;
-
-  let captureEnabled = false;
-  // Keep early requests until the recording preferences arrive at document_idle.
+  const EARLY_BUFFER_LIMIT = 25;
+  const MAX_HEADER_COUNT = 80;
+  const MAX_HEADER_VALUE_LEN = 4096;
+  const QUICK_STATIC_RE = /\.(?:js|mjs|css|map|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|otf|mp4|webm|mp3|wav|pdf)$/i;
+  let activePort = null;
+  let sendRecord;
+  let captureEnabled = null;
   let ignoreStaticNetwork = false;
-  let initialized = false;
-  let startupBuffer = [];
+  let generation = 1;
+  let probeSeq = 0;
+  let pendingProbe = null;
+  const earlyRequests = [];
+
+  function attachPort(port) {
+    if (activePort && activePort !== port) {
+      try {
+        activePort.close();
+      } catch (_err) {
+        // ignore
+      }
+    }
+    activePort = port;
+    sendRecord = port.postMessage.bind(port);
+    port.onmessage = ({ data }) => {
+      if (!data) return;
+      if (data.probeAck != null && pendingProbe && data.probeAck === pendingProbe.id) {
+        clearTimeout(pendingProbe.timer);
+        pendingProbe = null;
+        return;
+      }
+      if (data.disconnect && activePort === port) {
+        activePort = null;
+        sendRecord = null;
+        captureEnabled = false;
+        if (pendingProbe) {
+          clearTimeout(pendingProbe.timer);
+          const nextPort = pendingProbe.candidatePort;
+          pendingProbe = null;
+          if (nextPort) attachPort(nextPort);
+        }
+        return;
+      }
+      if (typeof data.enabled !== 'boolean') return;
+      generation = data.revision;
+      captureEnabled = data.enabled;
+      ignoreStaticNetwork = data.ignoreStaticNetwork;
+      for (const record of earlyRequests.splice(0)) emitCaptured(record, 1);
+    };
+  }
+
+  // The isolated script hands over a private port synchronously at document_start.
+  // Reconnection is only accepted if the existing port no longer responds to a live probe.
+  window.addEventListener(CONNECT_EVENT, (event) => {
+    event.stopImmediatePropagation();
+    const port = event.ports?.[0];
+    if (!port) return;
+    if (!activePort) {
+      attachPort(port);
+      return;
+    }
+    if (pendingProbe) {
+      clearTimeout(pendingProbe.timer);
+      pendingProbe = null;
+    }
+    const id = ++probeSeq;
+    const timer = setTimeout(() => {
+      if (!pendingProbe || pendingProbe.id !== id) return;
+      const nextPort = pendingProbe.candidatePort;
+      pendingProbe = null;
+      attachPort(nextPort);
+    }, 60);
+    pendingProbe = { id, candidatePort: port, timer };
+    try {
+      activePort.postMessage({ probe: id });
+    } catch (_err) {
+      clearTimeout(timer);
+      pendingProbe = null;
+      attachPort(port);
+    }
+  }, { capture: true });
 
   function resolveUrl(rawUrl) {
     try {
@@ -29,54 +101,71 @@
   function truncate(str, limit) {
     if (str == null) return '';
     const s = String(str);
-    return s.length <= limit ? s : s.slice(0, limit) + '…';
+    return {
+      value: s.length <= limit ? s : s.slice(0, limit) + '…',
+      truncated: s.length > limit
+    };
   }
 
   function serializeRequestBody(body) {
-    if (body == null) return '';
-    if (typeof body === 'string') return truncate(body, MAX_BODY_LEN);
-    if (body instanceof URLSearchParams) return truncate(body.toString(), MAX_BODY_LEN);
+    if (body == null) return { value: '', kind: 'none', truncated: false };
+    if (typeof body === 'string') {
+      const result = truncate(body, MAX_BODY_LEN);
+      return { value: result.value, kind: /^\s*[\[{]/.test(body) ? 'json' : 'text', truncated: result.truncated };
+    }
+    if (body instanceof URLSearchParams) {
+      const result = truncate(body.toString(), MAX_BODY_LEN);
+      return { value: result.value, kind: 'urlencoded', truncated: result.truncated };
+    }
     if (typeof FormData !== 'undefined' && body instanceof FormData) {
       const pairs = [];
+      let hasFile = false;
       try {
         body.forEach((v, k) => {
-          pairs.push(`${k}=${typeof v === 'string' ? v : `[File:${v && v.name ? v.name : 'binary'}]`}`);
+          if (typeof v === 'string') pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(v)}`);
+          else {
+            hasFile = true;
+            pairs.push(`${encodeURIComponent(k)}=[File:${v && v.name ? v.name : 'binary'}]`);
+          }
         });
       } catch (_err) {
-        return '[FormData]';
+        return { value: '[FormData]', kind: 'multipart', truncated: false };
       }
-      return truncate(pairs.join('&'), MAX_BODY_LEN);
+      const result = truncate(pairs.join('&'), MAX_BODY_LEN);
+      return { value: result.value, kind: hasFile ? 'multipart' : 'formdata', truncated: result.truncated };
     }
     if (typeof Blob !== 'undefined' && body instanceof Blob) {
-      return `[Blob ${body.type || 'application/octet-stream'} ${body.size} bytes]`;
+      return { value: `[Blob ${body.type || 'application/octet-stream'} ${body.size} bytes]`, kind: 'binary', truncated: false };
     }
     if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
-      return `[Binary ${body.byteLength || 0} bytes]`;
+      return { value: `[Binary ${body.byteLength || 0} bytes]`, kind: 'binary', truncated: false };
     }
-    try {
-      return truncate(JSON.stringify(body), MAX_BODY_LEN);
-    } catch (_err) {
-      return String(body);
-    }
+    return { value: '[Stream]', kind: 'stream', truncated: false };
   }
 
   function headersToObject(headers) {
     const obj = {};
     if (!headers) return obj;
+    let count = 0;
     try {
       if (typeof Headers !== 'undefined' && headers instanceof Headers) {
         headers.forEach((v, k) => {
-          obj[k] = v;
+          if (count >= MAX_HEADER_COUNT) return;
+          obj[String(k).slice(0, 256)] = String(v).slice(0, MAX_HEADER_VALUE_LEN);
+          count += 1;
         });
       } else if (Array.isArray(headers)) {
         headers.forEach((pair) => {
-          if (Array.isArray(pair) && pair.length >= 2) {
-            obj[String(pair[0])] = String(pair[1]);
+          if (count < MAX_HEADER_COUNT && Array.isArray(pair) && pair.length >= 2) {
+            obj[String(pair[0]).slice(0, 256)] = String(pair[1]).slice(0, MAX_HEADER_VALUE_LEN);
+            count += 1;
           }
         });
       } else if (typeof headers === 'object') {
         Object.keys(headers).forEach((k) => {
-          obj[k] = String(headers[k]);
+          if (count >= MAX_HEADER_COUNT) return;
+          obj[String(k).slice(0, 256)] = String(headers[k]).slice(0, MAX_HEADER_VALUE_LEN);
+          count += 1;
         });
       }
     } catch (_err) {
@@ -90,294 +179,195 @@
     return /json|text|xml|javascript|form-urlencoded|graphql/i.test(ct);
   }
 
+  function isStaticUrl(url) {
+    try {
+      return QUICK_STATIC_RE.test(new URL(url).pathname);
+    } catch (_err) {
+      return QUICK_STATIC_RE.test(String(url).split(/[?#]/, 1)[0]);
+    }
+  }
+
   function isSkippableUrl(url) {
     if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) return true;
-    return ignoreStaticNetwork && QUICK_STATIC_RE.test(url);
+    if (!ignoreStaticNetwork) return false;
+    return isStaticUrl(url);
   }
 
-  function getTargetOrigin() {
-    try {
-      if (window.location && window.location.origin && window.location.origin !== 'null') {
-        return window.location.origin;
-      }
-    } catch (_err) {
-      // ignore
-    }
-    return '*';
-  }
-
-  function emitCaptured(record) {
-    if (!initialized) {
-      if (startupBuffer.length < STARTUP_BUFFER_LIMIT) {
-        startupBuffer.push(record);
-      } else if (!QUICK_STATIC_RE.test(record.url)) {
-        // A burst of static requests must not crowd out early API responses.
-        const index = startupBuffer.findIndex((entry) => QUICK_STATIC_RE.test(entry.url));
-        if (index >= 0) {
-          startupBuffer.splice(index, 1);
-          startupBuffer.push(record);
+  function emitCaptured(record, startedGeneration) {
+    if (captureEnabled === null) {
+      if (earlyRequests.length < EARLY_BUFFER_LIMIT) {
+        earlyRequests.push(record);
+      } else if (!isStaticUrl(record.url)) {
+        const staticIdx = earlyRequests.findIndex((entry) => isStaticUrl(entry.url));
+        if (staticIdx >= 0) {
+          earlyRequests.splice(staticIdx, 1);
+          earlyRequests.push(record);
         }
       }
       return;
     }
-    if (!captureEnabled) return;
+    if (!captureEnabled || generation !== startedGeneration || isSkippableUrl(record.url)) return;
     try {
-      window.postMessage(
-        {
-          source: BRIDGE_SOURCE,
-          type: 'NET_CAPTURED',
-          payload: record
-        },
-        getTargetOrigin()
-      );
+      sendRecord({ ...record, revision: generation });
     } catch (_err) {
-      // ignore
+      // The extension may be reloaded during the request.
     }
   }
 
-  window.addEventListener('message', (event) => {
-    if (event.source !== window) return;
-    const msg = event.data;
-    if (!msg || msg.source !== BRIDGE_SOURCE) return;
-    if (msg.type === 'SET_NET_CAPTURE') {
-      captureEnabled = Boolean(msg.enabled);
-      ignoreStaticNetwork = msg.ignoreStaticNetwork !== false;
-      if (!initialized) {
-        initialized = true;
-        if (captureEnabled && startupBuffer.length > 0) {
-          const pending = startupBuffer;
-          startupBuffer = [];
-          pending.forEach((rec) => {
-            if (!isSkippableUrl(rec.url)) emitCaptured(rec);
-          });
-        } else {
-          startupBuffer = [];
+  // Read only the preview prefix of streams. A clone's cancel promise may wait for the page.
+  async function readPreview(message, limit) {
+    const reader = message.body?.getReader();
+    if (!reader) return { value: '', truncated: false };
+    const decoder = new TextDecoder();
+    let text = '';
+    try {
+      while (text.length <= limit) {
+        const { done, value } = await reader.read();
+        if (done) {
+          text += decoder.decode();
+          break;
         }
+        text += decoder.decode(value.subarray(0, limit * 4 + 4), { stream: true });
+        if (value.length > limit * 4 + 4) break;
       }
+      return truncate(text, limit);
+    } finally {
+      reader.cancel().catch(() => {});
     }
-  });
+  }
 
-  // 1. Hook window.fetch
+  function captureBody(record, bodyInfo) {
+    record.requestBody = bodyInfo.value;
+    record.bodyKind = bodyInfo.kind;
+    record.bodyTruncated = bodyInfo.truncated;
+    if (bodyInfo.kind === 'urlencoded' && !Object.keys(record.requestHeaders).some((k) => k.toLowerCase() === 'content-type')) {
+      record.requestHeaders['content-type'] = 'application/x-www-form-urlencoded;charset=UTF-8';
+    }
+  }
+
+  async function inspectFetch(record, response, bodyPromise, epoch) {
+    if (epoch !== generation || captureEnabled === false) return;
+    record.durationMs = Date.now() - record.timestamp;
+    try {
+      record.status = response?.status || 0;
+      const contentType = response?.headers.get('content-type') || '';
+      record.responseContentType = contentType.slice(0, 256);
+      if (!response) {
+        record.responseBodyPreview = '[Network Error]';
+      } else if (isTextLikeContentType(contentType) && !/event-stream/i.test(contentType)) {
+        const preview = await readPreview(response.clone(), MAX_RESP_LEN);
+        record.responseBodyPreview = preview.value;
+        record.responseTruncated = preview.truncated;
+        record.responseSize = Number(response.headers.get('content-length')) || preview.value.length;
+      } else {
+        record.responseBodyPreview = `[Non-text: ${record.responseContentType}]`;
+      }
+      if (bodyPromise) captureBody(record, await bodyPromise);
+      emitCaptured(record, epoch);
+    } catch (_err) {
+      // A reader can fail if the page aborts its request.
+    }
+  }
+
   const origFetch = window.fetch;
   if (typeof origFetch === 'function') {
     window.fetch = function hookedFetch(input, init) {
-      const shouldInspect = !initialized || captureEnabled;
-      if (!shouldInspect) {
-        return origFetch.apply(this, arguments);
-      }
-
-      const startedAt = Date.now();
-      let url = '';
-      let method = 'GET';
-      let reqHeaders = {};
-      let reqBody = '';
-      let reqBodyPromise = null;
-
+      if (captureEnabled === false || !sendRecord) return origFetch.apply(this, arguments);
+      const epoch = generation;
+      let record;
+      let bodyPromise;
       try {
-        if (typeof Request !== 'undefined' && input instanceof Request) {
-          url = resolveUrl(input.url);
-          method = (init && init.method) || input.method || 'GET';
-          reqHeaders = Object.assign(headersToObject(input.headers), headersToObject(init && init.headers));
-          if (init && init.body !== undefined) {
-            reqBody = serializeRequestBody(init.body);
-          } else if (!['GET', 'HEAD'].includes(String(method).toUpperCase()) && !input.bodyUsed) {
-            const reqCt = (input.headers && input.headers.get && input.headers.get('content-type')) || '';
-            if (isTextLikeContentType(reqCt)) {
-              try {
-                reqBodyPromise = input
-                  .clone()
-                  .text()
-                  .then((t) => truncate(t, MAX_BODY_LEN))
-                  .catch(() => '');
-              } catch (_cloneErr) {
-                reqBodyPromise = null;
-              }
+        const request = input instanceof Request ? input : null;
+        const url = resolveUrl(request ? request.url : input);
+        if (!isSkippableUrl(url)) {
+          record = {
+            kind: 'fetch', url, pageUrl: window.location.href, timestamp: Date.now(),
+            method: String(init?.method || request?.method || 'GET'),
+            requestHeaders: headersToObject(init?.headers ?? request?.headers)
+          };
+          if (init?.body != null || !request?.body) {
+            captureBody(record, serializeRequestBody(init?.body));
+          } else {
+            const type = request.headers.get('content-type') || '';
+            captureBody(record, { value: '[Binary]', kind: /multipart/i.test(type) ? 'multipart' : 'binary', truncated: false });
+            if (type && isTextLikeContentType(type) && !request.bodyUsed) {
+              bodyPromise = readPreview(request.clone(), MAX_BODY_LEN)
+                .then((preview) => ({ ...preview, kind: /urlencoded/i.test(type) ? 'urlencoded' : /json/i.test(type) ? 'json' : 'text' }))
+                .catch(() => ({ value: '', kind: 'stream', truncated: true }));
             }
-          }
-        } else {
-          url = resolveUrl(input);
-          method = (init && init.method) || 'GET';
-          reqHeaders = headersToObject(init && init.headers);
-          if (init && init.body !== undefined) {
-            reqBody = serializeRequestBody(init.body);
           }
         }
       } catch (_err) {
-        // ignore extraction errors
+        record = null;
       }
-
-      if (isSkippableUrl(url)) {
-        return origFetch.apply(this, arguments);
-      }
-
-      const emitWithBody = (record) => {
-        if (reqBodyPromise) {
-          reqBodyPromise.then((resolvedBody) => {
-            record.requestBody = resolvedBody || record.requestBody;
-            emitCaptured(record);
-          });
-        } else {
-          emitCaptured(record);
-        }
-      };
-
-      return origFetch.apply(this, arguments).then(
-        (response) => {
-          try {
-            const contentType = (response.headers && response.headers.get('content-type')) || '';
-            const status = response.status || 0;
-            const durationMs = Date.now() - startedAt;
-
-            if (isTextLikeContentType(contentType)) {
-              const cloned = response.clone();
-              cloned
-                .text()
-                .then((text) => {
-                  emitWithBody({
-                    kind: 'fetch',
-                    method: String(method).toUpperCase(),
-                    url,
-                    pageUrl: window.location.href,
-                    requestHeaders: reqHeaders,
-                    requestBody: reqBody,
-                    status,
-                    responseContentType: contentType,
-                    responseBodyPreview: truncate(text, MAX_RESP_LEN),
-                    responseSize: text ? text.length : 0,
-                    durationMs,
-                    timestamp: startedAt
-                  });
-                })
-                .catch(() => {
-                  emitWithBody({
-                    kind: 'fetch',
-                    method: String(method).toUpperCase(),
-                    url,
-                    pageUrl: window.location.href,
-                    requestHeaders: reqHeaders,
-                    requestBody: reqBody,
-                    status,
-                    responseContentType: contentType,
-                    responseBodyPreview: '',
-                    responseSize: 0,
-                    durationMs,
-                    timestamp: startedAt
-                  });
-                });
-            } else {
-              emitWithBody({
-                kind: 'fetch',
-                method: String(method).toUpperCase(),
-                url,
-                pageUrl: window.location.href,
-                requestHeaders: reqHeaders,
-                requestBody: reqBody,
-                status,
-                responseContentType: contentType,
-                responseBodyPreview: `[Non-text: ${contentType}]`,
-                responseSize: 0,
-                durationMs,
-                timestamp: startedAt
-              });
-            }
-          } catch (_err) {
-            // never break page fetch
-          }
-          return response;
-        },
-        (err) => {
-          emitWithBody({
-            kind: 'fetch',
-            method: String(method).toUpperCase(),
-            url,
-            pageUrl: window.location.href,
-            requestHeaders: reqHeaders,
-            requestBody: reqBody,
-            status: 0,
-            responseContentType: '',
-            responseBodyPreview: `[Network Error: ${err && err.message ? err.message : 'failed'}]`,
-            responseSize: 0,
-            durationMs: Date.now() - startedAt,
-            timestamp: startedAt
-          });
-          throw err;
-        }
-      );
-    };
-  }
-
-  // 2. Hook XMLHttpRequest
-  if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype) {
-    const origOpen = XMLHttpRequest.prototype.open;
-    const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
-    const origSend = XMLHttpRequest.prototype.send;
-
-    XMLHttpRequest.prototype.open = function hookedOpen(method, url) {
-      this.__arMeta = {
-        method: String(method || 'GET').toUpperCase(),
-        url: resolveUrl(url),
-        headers: {},
-        body: '',
-        startedAt: 0
-      };
-      return origOpen.apply(this, arguments);
-    };
-
-    XMLHttpRequest.prototype.setRequestHeader = function hookedSetHeader(name, value) {
-      if (this.__arMeta && name) {
-        this.__arMeta.headers[String(name)] = String(value);
-      }
-      return origSetHeader.apply(this, arguments);
-    };
-
-    XMLHttpRequest.prototype.send = function hookedSend(body) {
-      const shouldInspect = !initialized || captureEnabled;
-      if (shouldInspect && this.__arMeta && !isSkippableUrl(this.__arMeta.url)) {
-        const meta = this.__arMeta;
-        meta.startedAt = Date.now();
-        meta.body = serializeRequestBody(body);
-
-        this.addEventListener(
-          'loadend',
-          () => {
-            try {
-              const contentType = this.getResponseHeader('content-type') || '';
-              let preview = '';
-              let size = 0;
-              if ((!this.responseType || this.responseType === 'text') && isTextLikeContentType(contentType)) {
-                const rawText = typeof this.responseText === 'string' ? this.responseText : '';
-                size = rawText.length;
-                preview = truncate(rawText, MAX_RESP_LEN);
-              } else if (this.responseType === 'json' && this.response != null) {
-                const str = JSON.stringify(this.response);
-                size = str.length;
-                preview = truncate(str, MAX_RESP_LEN);
-              } else if (contentType) {
-                preview = `[${this.responseType || 'binary'}: ${contentType}]`;
-              }
-
-              emitCaptured({
-                kind: 'xhr',
-                method: meta.method,
-                url: meta.url,
-                pageUrl: window.location.href,
-                requestHeaders: meta.headers,
-                requestBody: meta.body,
-                status: this.status || 0,
-                responseContentType: contentType,
-                responseBodyPreview: preview,
-                responseSize: size,
-                durationMs: Date.now() - meta.startedAt,
-                timestamp: meta.startedAt
-              });
-            } catch (_err) {
-              // never break page XHR
-            }
-          },
-          { once: true }
+      const result = origFetch.apply(this, arguments);
+      if (record) {
+        result.then(
+          (response) => inspectFetch(record, response, bodyPromise, epoch),
+          () => inspectFetch(record, null, bodyPromise, epoch)
         );
       }
-      return origSend.apply(this, arguments);
+      return result;
     };
   }
+
+  const xhrRequests = new WeakMap();
+  const proto = XMLHttpRequest.prototype;
+  const origOpen = proto.open;
+  const origSetHeader = proto.setRequestHeader;
+  const origSend = proto.send;
+
+  proto.open = function hookedOpen(method, url) {
+    const result = origOpen.apply(this, arguments);
+    xhrRequests.delete(this);
+    if (captureEnabled !== false && sendRecord) {
+      const absoluteUrl = resolveUrl(url);
+      if (!isSkippableUrl(absoluteUrl)) {
+        xhrRequests.set(this, {
+          kind: 'xhr', method: String(method), url: absoluteUrl, pageUrl: window.location.href,
+          requestHeaders: Object.create(null), epoch: generation
+        });
+      }
+    }
+    return result;
+  };
+
+  proto.setRequestHeader = function hookedSetHeader(name, value) {
+    const result = origSetHeader.apply(this, arguments);
+    const record = xhrRequests.get(this);
+    if (record && captureEnabled !== false && Object.keys(record.requestHeaders).length < MAX_HEADER_COUNT) {
+      record.requestHeaders[String(name).slice(0, 256)] = String(value).slice(0, MAX_HEADER_VALUE_LEN);
+    }
+    return result;
+  };
+
+  proto.send = function hookedSend(body) {
+    const record = xhrRequests.get(this);
+    if (record && captureEnabled !== false && record.epoch === generation) {
+      record.timestamp = Date.now();
+      captureBody(record, serializeRequestBody(body));
+      this.addEventListener('loadend', () => {
+        if (record !== xhrRequests.get(this) || record.epoch !== generation || captureEnabled === false) return;
+        xhrRequests.delete(this);
+        try {
+          const contentType = (this.getResponseHeader('content-type') || '').slice(0, 256);
+          let text = '';
+          if ((!this.responseType || this.responseType === 'text') && isTextLikeContentType(contentType)) {
+            text = this.responseText || '';
+          } else if (this.responseType === 'json' && this.response != null) {
+            text = JSON.stringify(this.response);
+          }
+          const preview = truncate(text, MAX_RESP_LEN);
+          emitCaptured({
+            ...record, status: this.status, responseContentType: contentType,
+            responseBodyPreview: preview.value, responseTruncated: preview.truncated,
+            responseSize: text.length, durationMs: Date.now() - record.timestamp
+          }, record.epoch);
+        } catch (_err) {
+          // A failed request can have an inaccessible response.
+        }
+      }, { once: true });
+    }
+    return origSend.apply(this, arguments);
+  };
 })();

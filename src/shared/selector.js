@@ -485,6 +485,20 @@
     return `field_${existingCount + 1}`;
   }
 
+  function resolveListItem(el) {
+    for (let item = el; item?.parentElement; item = item.parentElement) {
+      if (/^(BODY|HTML)$/i.test(item.tagName)) break;
+      const classes = getStableClasses(item);
+      const siblings = Array.from(item.parentElement.children);
+      const repeated = siblings.some((other) =>
+        other !== item && other.tagName === item.tagName &&
+        (classes.length === 0 || getStableClasses(other).some((name) => classes.includes(name)))
+      );
+      if (repeated && (classes.length || /^(LI|TR|ARTICLE)$/i.test(item.tagName))) return item;
+    }
+    return el;
+  }
+
   function buildListSelector(el, doc) {
     const ownerDoc = doc || (el && el.ownerDocument);
     if (!el || el.nodeType !== 1) {
@@ -551,6 +565,7 @@
     buildUniqueCssPath,
     buildStructuralXPath,
     buildSelectorCandidates,
+    resolveListItem,
     buildListSelector,
     extractElementInfo,
     queryBySelector,
